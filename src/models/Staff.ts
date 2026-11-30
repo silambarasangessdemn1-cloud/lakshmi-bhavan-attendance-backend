@@ -15,6 +15,8 @@ export interface IStaff extends Document {
   monthlyLoanDeduction?: number;
   autoLoanDeduct?: boolean;
   photo?: string;
+  faceDescriptor?: number[];
+  faceEnrolled?: boolean;
   aadhaarNumber?: string;
   aadhaarCard?: string; // Cloudinary image URL or Base64
   branchId?: string;
@@ -42,6 +44,8 @@ const StaffSchema = new Schema<IStaff>(
     monthlyLoanDeduction: { type: Number, default: 0, min: 0 },
     autoLoanDeduct: { type: Boolean, default: true },
     photo: { type: String, default: '' },
+    faceDescriptor: { type: [Number], default: undefined },
+    faceEnrolled: { type: Boolean, default: false },
     aadhaarNumber: { type: String, default: '', trim: true },
     aadhaarCard: { type: String, default: '' },
     notes: { type: String, default: '', trim: true },

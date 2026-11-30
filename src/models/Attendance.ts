@@ -11,6 +11,7 @@ export interface IAttendance extends Document {
   inTime?: string;
   outTime?: string;
   ot: number;
+  verificationMode?: 'manual' | 'face';
   notes?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -28,9 +29,10 @@ const AttendanceSchema = new Schema<IAttendance>(
       required: true,
       default: 'present',
     },
-    inTime: { type: String, default: '09:00' },
-    outTime: { type: String, default: '18:00' },
+    inTime: { type: String, default: '' },
+    outTime: { type: String, default: '' },
     ot: { type: Number, default: 0, min: 0 },
+    verificationMode: { type: String, enum: ['manual', 'face'], default: 'manual' },
     notes: { type: String, default: '' },
   },
   { timestamps: true }

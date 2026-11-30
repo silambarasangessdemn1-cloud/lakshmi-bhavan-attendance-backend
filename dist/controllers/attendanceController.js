@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.deleteAttendance = exports.markAllPresentForDate = exports.replaceDateAttendance = exports.saveBulkAttendance = exports.saveAttendanceRecord = exports.getAttendance = void 0;
+exports.markFaceAttendance = exports.deleteAttendance = exports.markAllPresentForDate = exports.replaceDateAttendance = exports.saveBulkAttendance = exports.saveAttendanceRecord = exports.getAttendance = void 0;
 const Attendance_js_1 = require("../models/Attendance.js");
 const Staff_js_1 = require("../models/Staff.js");
 const db_js_1 = require("../config/db.js");
@@ -191,3 +191,219 @@ const deleteAttendance = async (req, res) => {
     }
 };
 exports.deleteAttendance = deleteAttendance;
+function getCurrentServerDateTime() {
+    const now = new Date();
+    let dateParts;
+    let timeParts;
+    try {
+        dateParts = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+        }).format(now);
+        timeParts = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Kolkata',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+        }).format(now);
+    }
+    catch {
+        dateParts = now.toISOString().slice(0, 10);
+        timeParts = now.toTimeString().slice(0, 5);
+    }
+    return { date: dateParts, time: timeParts, timestamp: now.getTime() };
+}
+function parseTimeToMinutes(timeStr) {
+    if (!timeStr)
+        return 0;
+    const [h, m] = timeStr.split(':').map(Number);
+    return (h || 0) * 60 + (m || 0);
+}
+const markFaceAttendance = async (req, res) => {
+    try {
+        const user = req.user;
+        if (!user) {
+            return res.status(401).json({ success: false, message: 'Authentication required. Admin access required.' });
+        }
+        const { staffId, action = 'auto', overrideStatus = false } = req.body;
+        if (!staffId) {
+            return res.status(400).json({ success: false, message: 'staffId is required.' });
+        }
+        // 1. Verify staff exists and is active
+        let staff = null;
+        if ((0, db_js_1.isUsingFallback)()) {
+            staff = db_js_1.fallbackStore.staff.find((s) => s.id === staffId);
+        }
+        else {
+            staff = await Staff_js_1.StaffModel.findOne({ id: staffId }).collation({ locale: 'en', strength: 2 });
+        }
+        if (!staff) {
+            return res.status(404).json({ success: false, message: `Staff member "${staffId}" not found.` });
+        }
+        if (staff.status === 'inactive') {
+            return res.status(400).json({ success: false, message: `Staff member "${staff.name}" (${staffId}) is inactive.` });
+        }
+        // 2. Verify branch authorization
+        if (user.role !== 'superadmin' && user.branchId && staff.branchId && staff.branchId !== user.branchId) {
+            return res.status(403).json({
+                success: false,
+                message: 'Forbidden. You cannot mark attendance for staff belonging to another branch.',
+            });
+        }
+        // 3. Current authoritative server time & date
+        const { date, time: currentTime } = getCurrentServerDateTime();
+        const currentMins = parseTimeToMinutes(currentTime);
+        // 4. Fetch existing attendance for this staff and date
+        let existing = null;
+        if ((0, db_js_1.isUsingFallback)()) {
+            existing = db_js_1.fallbackStore.attendance.find((a) => a.staffId === staffId && a.date === date);
+        }
+        else {
+            existing = await Attendance_js_1.AttendanceModel.findOne({ staffId, date });
+        }
+        // Case A: Record already exists
+        if (existing) {
+            // Check conflict with manually set absent / leave
+            if ((existing.status === 'absent' || existing.status === 'leave') && !overrideStatus) {
+                return res.status(409).json({
+                    success: false,
+                    conflict: true,
+                    currentStatus: existing.status,
+                    message: `${staff.name} is currently marked as "${existing.status.toUpperCase()}". Confirm override to mark Present?`,
+                });
+            }
+            // If already both in and out are recorded
+            if (existing.inTime && existing.outTime && existing.status === 'present') {
+                return res.json({
+                    success: true,
+                    alreadyCompleted: true,
+                    actionTaken: 'none',
+                    message: `Today's attendance already completed for ${staff.name} (In: ${existing.inTime}, Out: ${existing.outTime}).`,
+                    data: existing,
+                    staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+                });
+            }
+            // Check debouncing: prevent immediate duplicate checkout right after check-in
+            if (existing.inTime && !existing.outTime) {
+                const inMins = parseTimeToMinutes(existing.inTime);
+                const diffMins = currentMins - inMins;
+                if (diffMins >= 0 && diffMins < 2 && action !== 'check-out') {
+                    return res.status(400).json({
+                        success: false,
+                        duplicateBlocked: true,
+                        message: `Check-in for ${staff.name} was recorded just now at ${existing.inTime}. Please wait at least 2 minutes before checking out.`,
+                        data: existing,
+                    });
+                }
+                // Record Check-Out
+                const updatedNotes = existing.notes
+                    ? `${existing.notes} | Face Verified Check-Out`
+                    : 'Face Verified Check-Out';
+                const updatedPayload = {
+                    ...existing,
+                    outTime: currentTime,
+                    verificationMode: 'face',
+                    notes: updatedNotes,
+                };
+                if ((0, db_js_1.isUsingFallback)()) {
+                    const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === staffId && a.date === date);
+                    db_js_1.fallbackStore.attendance[idx] = updatedPayload;
+                    (0, db_js_1.saveFallbackToDisk)();
+                    return res.json({
+                        success: true,
+                        actionTaken: 'check-out',
+                        message: `Check-Out recorded for ${staff.name} at ${currentTime}.`,
+                        data: updatedPayload,
+                        staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+                    });
+                }
+                existing.outTime = currentTime;
+                existing.verificationMode = 'face';
+                existing.notes = updatedNotes;
+                await existing.save();
+                return res.json({
+                    success: true,
+                    actionTaken: 'check-out',
+                    message: `Check-Out recorded for ${staff.name} at ${currentTime}.`,
+                    data: existing,
+                    staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+                });
+            }
+            // If existing had no inTime (or was overridden from absent/leave)
+            const overrideNote = (existing.status === 'absent' || existing.status === 'leave')
+                ? `Face Check-In (Overrode ${existing.status})`
+                : 'Face Verified Check-In';
+            const updatedPayload = {
+                ...existing,
+                status: 'present',
+                inTime: currentTime,
+                outTime: existing.outTime || undefined,
+                verificationMode: 'face',
+                notes: existing.notes ? `${existing.notes} | ${overrideNote}` : overrideNote,
+            };
+            if ((0, db_js_1.isUsingFallback)()) {
+                const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === staffId && a.date === date);
+                db_js_1.fallbackStore.attendance[idx] = updatedPayload;
+                (0, db_js_1.saveFallbackToDisk)();
+                return res.json({
+                    success: true,
+                    actionTaken: 'check-in',
+                    message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
+                    data: updatedPayload,
+                    staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+                });
+            }
+            existing.status = 'present';
+            existing.inTime = currentTime;
+            existing.verificationMode = 'face';
+            existing.notes = updatedPayload.notes;
+            await existing.save();
+            return res.json({
+                success: true,
+                actionTaken: 'check-in',
+                message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
+                data: existing,
+                staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+            });
+        }
+        // Case B: No attendance record exists today &rarr; Create new Check-In
+        const newRecordId = `att-${staffId}-${date}`;
+        const newRecord = {
+            id: newRecordId,
+            staffId,
+            branchId: staff.branchId || '',
+            date,
+            status: 'present',
+            inTime: currentTime,
+            outTime: '',
+            ot: 0,
+            verificationMode: 'face',
+            notes: 'Face Verified Check-In',
+        };
+        if ((0, db_js_1.isUsingFallback)()) {
+            db_js_1.fallbackStore.attendance.push(newRecord);
+            (0, db_js_1.saveFallbackToDisk)();
+            return res.json({
+                success: true,
+                actionTaken: 'check-in',
+                message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
+                data: newRecord,
+                staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+            });
+        }
+        const created = await Attendance_js_1.AttendanceModel.findOneAndUpdate({ staffId, date }, newRecord, { upsert: true, new: true, setDefaultsOnInsert: true });
+        res.json({
+            success: true,
+            actionTaken: 'check-in',
+            message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
+            data: created,
+            staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+        });
+    }
+    catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+exports.markFaceAttendance = markFaceAttendance;

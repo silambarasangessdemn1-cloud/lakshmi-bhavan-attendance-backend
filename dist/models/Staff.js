@@ -51,6 +51,8 @@ const StaffSchema = new mongoose_1.Schema({
     monthlyLoanDeduction: { type: Number, default: 0, min: 0 },
     autoLoanDeduct: { type: Boolean, default: true },
     photo: { type: String, default: '' },
+    faceDescriptor: { type: [Number], default: undefined },
+    faceEnrolled: { type: Boolean, default: false },
     aadhaarNumber: { type: String, default: '', trim: true },
     aadhaarCard: { type: String, default: '' },
     notes: { type: String, default: '', trim: true },

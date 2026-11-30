@@ -23,7 +23,9 @@ export const getStaff = async (req: Request, res: Response) => {
       if (filterBranchId) {
         list = list.filter((s) => s.branchId === filterBranchId);
       }
-      return res.json({ success: true, count: list.length, data: list });
+      // Project out faceDescriptor for security and performance
+      const safeList = list.map(({ faceDescriptor, ...rest }) => rest);
+      return res.json({ success: true, count: safeList.length, data: safeList });
     }
 
     const query: any = {};
@@ -31,7 +33,7 @@ export const getStaff = async (req: Request, res: Response) => {
       query.branchId = filterBranchId;
     }
 
-    const staff = await StaffModel.find(query).sort({ createdAt: -1 });
+    const staff = await StaffModel.find(query).select('-faceDescriptor').sort({ createdAt: -1 });
     res.json({ success: true, count: staff.length, data: staff });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
@@ -44,9 +46,10 @@ export const getStaffById = async (req: Request, res: Response) => {
     if (isUsingFallback()) {
       const found = fallbackStore.staff.find((s) => s.id === id);
       if (!found) return res.status(404).json({ success: false, message: 'Staff member not found' });
-      return res.json({ success: true, data: found });
+      const { faceDescriptor, ...safeFound } = found;
+      return res.json({ success: true, data: safeFound });
     }
-    const staff = await StaffModel.findOne({ id }).collation({ locale: 'en', strength: 2 });
+    const staff = await StaffModel.findOne({ id }).select('-faceDescriptor').collation({ locale: 'en', strength: 2 });
     if (!staff) return res.status(404).json({ success: false, message: 'Staff member not found' });
     res.json({ success: true, data: staff });
   } catch (error: any) {
@@ -176,6 +179,196 @@ export const deleteStaff = async (req: Request, res: Response) => {
     await LoanAdvanceModel.deleteMany({ staffId: id });
 
     res.json({ success: true, message: `Staff member ${id} and associated records deleted.` });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const getStaffFaceDescriptors = async (req: Request, res: Response) => {
+  try {
+    const user = req.user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+
+    const requestedBranchId = (req.query.branchId as string) || '';
+    let filterBranchId = '';
+    if (user.role !== 'superadmin' && user.branchId) {
+      filterBranchId = user.branchId;
+    } else if (requestedBranchId && requestedBranchId !== 'all') {
+      filterBranchId = requestedBranchId;
+    }
+
+    if (isUsingFallback()) {
+      let list = fallbackStore.staff || [];
+      list = list.filter(
+        (s) =>
+          s.status !== 'inactive' &&
+          s.faceEnrolled &&
+          Array.isArray(s.faceDescriptor) &&
+          s.faceDescriptor.length === 128
+      );
+      if (filterBranchId) {
+        list = list.filter((s) => s.branchId === filterBranchId);
+      }
+      const data = list.map((s) => ({
+        id: s.id,
+        name: s.name,
+        branchId: s.branchId,
+        photo: s.photo || '',
+        faceDescriptor: s.faceDescriptor,
+      }));
+      return res.json({ success: true, count: data.length, data });
+    }
+
+    const query: any = {
+      status: { $ne: 'inactive' },
+      faceEnrolled: true,
+      faceDescriptor: { $exists: true, $not: { $size: 0 } },
+    };
+    if (filterBranchId) {
+      query.branchId = filterBranchId;
+    }
+
+    const list = await StaffModel.find(query).select('id name branchId photo faceDescriptor').lean();
+    res.json({ success: true, count: list.length, data: list });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const enrollStaffFace = async (req: Request, res: Response) => {
+  try {
+    const user = req.user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+
+    const { id } = req.params;
+    const { descriptor } = req.body;
+
+    if (!Array.isArray(descriptor) || descriptor.length !== 128) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid face descriptor. Expected a 128-dimensional floating point vector.',
+      });
+    }
+
+    const isValidNumbers = descriptor.every((n) => typeof n === 'number' && Number.isFinite(n));
+    if (!isValidNumbers) {
+      return res.status(400).json({
+        success: false,
+        message: 'Face descriptor contains invalid non-numeric or non-finite values.',
+      });
+    }
+
+    if (isUsingFallback()) {
+      const idx = fallbackStore.staff.findIndex((s) => s.id === id);
+      if (idx === -1) {
+        return res.status(404).json({ success: false, message: 'Staff member not found.' });
+      }
+
+      if (user.role !== 'superadmin' && user.branchId && fallbackStore.staff[idx].branchId !== user.branchId) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. You cannot manage staff outside your branch.',
+        });
+      }
+
+      fallbackStore.staff[idx] = {
+        ...fallbackStore.staff[idx],
+        faceDescriptor: descriptor,
+        faceEnrolled: true,
+      };
+      saveFallbackToDisk();
+
+      return res.json({
+        success: true,
+        message: 'Face enrolled successfully.',
+        data: { id, faceEnrolled: true },
+      });
+    }
+
+    const staff = await StaffModel.findOne({ id }).collation({ locale: 'en', strength: 2 });
+    if (!staff) {
+      return res.status(404).json({ success: false, message: 'Staff member not found.' });
+    }
+
+    if (user.role !== 'superadmin' && user.branchId && staff.branchId !== user.branchId) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. You cannot manage staff outside your branch.',
+      });
+    }
+
+    staff.faceDescriptor = descriptor;
+    staff.faceEnrolled = true;
+    await staff.save();
+
+    res.json({
+      success: true,
+      message: 'Face enrolled successfully.',
+      data: { id, faceEnrolled: true },
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const deleteStaffFace = async (req: Request, res: Response) => {
+  try {
+    const user = req.user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+
+    const { id } = req.params;
+
+    if (isUsingFallback()) {
+      const idx = fallbackStore.staff.findIndex((s) => s.id === id);
+      if (idx === -1) {
+        return res.status(404).json({ success: false, message: 'Staff member not found.' });
+      }
+
+      if (user.role !== 'superadmin' && user.branchId && fallbackStore.staff[idx].branchId !== user.branchId) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. You cannot manage staff outside your branch.',
+        });
+      }
+
+      delete fallbackStore.staff[idx].faceDescriptor;
+      fallbackStore.staff[idx].faceEnrolled = false;
+      saveFallbackToDisk();
+
+      return res.json({
+        success: true,
+        message: 'Face registration deleted successfully.',
+        data: { id, faceEnrolled: false },
+      });
+    }
+
+    const staff = await StaffModel.findOne({ id }).collation({ locale: 'en', strength: 2 });
+    if (!staff) {
+      return res.status(404).json({ success: false, message: 'Staff member not found.' });
+    }
+
+    if (user.role !== 'superadmin' && user.branchId && staff.branchId !== user.branchId) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. You cannot manage staff outside your branch.',
+      });
+    }
+
+    staff.faceDescriptor = undefined;
+    staff.faceEnrolled = false;
+    await staff.save();
+
+    res.json({
+      success: true,
+      message: 'Face registration deleted successfully.',
+      data: { id, faceEnrolled: false },
+    });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
   }

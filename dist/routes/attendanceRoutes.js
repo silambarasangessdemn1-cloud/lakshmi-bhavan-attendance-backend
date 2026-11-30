@@ -10,5 +10,6 @@ router.post('/record', attendanceController_js_1.saveAttendanceRecord);
 router.post('/bulk', attendanceController_js_1.saveBulkAttendance);
 router.post('/replace-date', attendanceController_js_1.replaceDateAttendance);
 router.post('/mark-all-present', attendanceController_js_1.markAllPresentForDate);
+router.post('/face-mark', attendanceController_js_1.markFaceAttendance);
 router.delete('/', attendanceController_js_1.deleteAttendance);
 exports.default = router;

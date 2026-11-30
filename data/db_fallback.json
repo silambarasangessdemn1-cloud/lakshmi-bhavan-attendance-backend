@@ -3,6 +3,9 @@
   "attendance": [],
   "loanAdvances": [],
   "payments": [],
+  "branches": [],
+  "users": [],
+  "transferRequests": [],
   "settings": {
     "companyName": "Shree Lakshmi Bhavan",
     "tagline": "Staff Salary & Attendance Manager",
