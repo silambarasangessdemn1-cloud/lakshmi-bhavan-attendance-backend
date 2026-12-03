@@ -262,6 +262,14 @@ export const enrollStaffFace = async (req: Request, res: Response) => {
       });
     }
 
+    const magnitude = Math.sqrt(descriptor.reduce((sum, n) => sum + n * n, 0));
+    if (magnitude <= 0.1) {
+      return res.status(400).json({
+        success: false,
+        message: 'Face descriptor quality check failed (empty vector). Please re-capture clearly.',
+      });
+    }
+
     if (isUsingFallback()) {
       const idx = fallbackStore.staff.findIndex((s) => s.id === id);
       if (idx === -1) {

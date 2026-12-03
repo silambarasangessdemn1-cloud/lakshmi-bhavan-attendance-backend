@@ -306,8 +306,19 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
         });
       }
 
-      // Check debouncing: prevent immediate duplicate checkout right after check-in
+      // Check debouncing & In-Only protection when already checked in
       if (existing.inTime && !existing.outTime) {
+        if (action === 'check-in') {
+          return res.json({
+            success: true,
+            alreadyCompleted: true,
+            actionTaken: 'none',
+            message: `${staff.name} is already checked in today at ${existing.inTime}.`,
+            data: existing,
+            staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+          });
+        }
+
         const inMins = parseTimeToMinutes(existing.inTime);
         const diffMins = currentMins - inMins;
         if (diffMins >= 0 && diffMins < 2 && action !== 'check-out') {
@@ -359,7 +370,15 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
       }
 
       // If existing had no inTime (or was overridden from absent/leave)
-      const overrideNote = (existing.status === 'absent' || existing.status === 'leave')
+      if (action === 'check-out' && !existing.inTime) {
+        return res.status(400).json({
+          success: false,
+          message: `No check-in recorded yet for ${staff.name} today. Switch to Smart Auto or In Only to check in first.`,
+        });
+      }
+
+      const wasAbsentOrLeave = existing.status === 'absent' || existing.status === 'leave';
+      const overrideNote = wasAbsentOrLeave
         ? `Face Check-In (Overrode ${existing.status})`
         : 'Face Verified Check-In';
 
@@ -367,7 +386,7 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
         ...existing,
         status: 'present',
         inTime: currentTime,
-        outTime: existing.outTime || undefined,
+        outTime: wasAbsentOrLeave ? '' : existing.outTime || '',
         verificationMode: 'face',
         notes: existing.notes ? `${existing.notes} | ${overrideNote}` : overrideNote,
       };
@@ -387,6 +406,9 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
 
       existing.status = 'present';
       existing.inTime = currentTime;
+      if (wasAbsentOrLeave) {
+        existing.outTime = '';
+      }
       existing.verificationMode = 'face';
       existing.notes = updatedPayload.notes;
       await existing.save();
@@ -400,7 +422,13 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
       });
     }
 
-    // Case B: No attendance record exists today &rarr; Create new Check-In
+    // Case B: No attendance record exists today
+    if (action === 'check-out') {
+      return res.status(400).json({
+        success: false,
+        message: `No check-in recorded yet for ${staff.name} today. Switch to Smart Auto or In Only to check in first.`,
+      });
+    }
     const newRecordId = `att-${staffId}-${date}`;
     const newRecord = {
       id: newRecordId,

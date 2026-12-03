@@ -236,6 +236,13 @@ const enrollStaffFace = async (req, res) => {
                 message: 'Face descriptor contains invalid non-numeric or non-finite values.',
             });
         }
+        const magnitude = Math.sqrt(descriptor.reduce((sum, n) => sum + n * n, 0));
+        if (magnitude <= 0.1) {
+            return res.status(400).json({
+                success: false,
+                message: 'Face descriptor quality check failed (empty vector). Please re-capture clearly.',
+            });
+        }
         if ((0, db_js_1.isUsingFallback)()) {
             const idx = db_js_1.fallbackStore.staff.findIndex((s) => s.id === id);
             if (idx === -1) {
