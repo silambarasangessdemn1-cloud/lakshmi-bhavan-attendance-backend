@@ -18,6 +18,7 @@ export interface FallbackData {
   branches: any[];
   users: any[];
   transferRequests?: any[];
+  auditLogs?: any[];
 }
 
 export const fallbackStore: FallbackData = {
@@ -28,6 +29,7 @@ export const fallbackStore: FallbackData = {
   branches: [],
   users: [],
   transferRequests: [],
+  auditLogs: [],
   settings: {
     companyName: 'Shree Lakshmi Bhavan',
     tagline: 'Staff Salary & Attendance Manager',

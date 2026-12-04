@@ -6,7 +6,7 @@ const authMiddleware_js_1 = require("../middleware/authMiddleware.js");
 const router = (0, express_1.Router)();
 router.use(authMiddleware_js_1.optionalAuth);
 router.get('/', staffController_js_1.getStaff);
-router.get('/face-descriptors', staffController_js_1.getStaffFaceDescriptors);
+router.get('/face-challenge', staffController_js_1.getFaceChallenge);
 router.get('/:id', staffController_js_1.getStaffById);
 router.post('/', staffController_js_1.createStaff);
 router.put('/:id', staffController_js_1.updateStaff);

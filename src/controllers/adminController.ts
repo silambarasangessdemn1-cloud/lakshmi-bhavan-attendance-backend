@@ -6,8 +6,10 @@ import { PaymentModel } from '../models/Payment.js';
 import { SettingsModel } from '../models/Settings.js';
 import { isUsingFallback, isMongoDBConnected, fallbackStore, saveFallbackToDisk } from '../config/db.js';
 import { defaultSettings } from './settingsController.js';
+import { checkPythonRecognitionHealth } from '../services/faceRecognition.service.js';
 
-export const getHealth = (_req: Request, res: Response) => {
+export const getHealth = async (_req: Request, res: Response) => {
+  const pythonHealth = await checkPythonRecognitionHealth();
   res.json({
     status: 'ok',
     timestamp: new Date().toISOString(),
@@ -17,6 +19,7 @@ export const getHealth = (_req: Request, res: Response) => {
       connected: isMongoDBConnected(),
       fallbackActive: isUsingFallback(),
     },
+    faceRecognitionService: pythonHealth,
   });
 };
 

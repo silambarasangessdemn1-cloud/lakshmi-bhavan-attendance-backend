@@ -8,7 +8,9 @@ const Payment_js_1 = require("../models/Payment.js");
 const Settings_js_1 = require("../models/Settings.js");
 const db_js_1 = require("../config/db.js");
 const settingsController_js_1 = require("./settingsController.js");
-const getHealth = (_req, res) => {
+const faceRecognition_service_js_1 = require("../services/faceRecognition.service.js");
+const getHealth = async (_req, res) => {
+    const pythonHealth = await (0, faceRecognition_service_js_1.checkPythonRecognitionHealth)();
     res.json({
         status: 'ok',
         timestamp: new Date().toISOString(),
@@ -18,6 +20,7 @@ const getHealth = (_req, res) => {
             connected: (0, db_js_1.isMongoDBConnected)(),
             fallbackActive: (0, db_js_1.isUsingFallback)(),
         },
+        faceRecognitionService: pythonHealth,
     });
 };
 exports.getHealth = getHealth;

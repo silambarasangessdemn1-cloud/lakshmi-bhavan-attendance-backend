@@ -24,6 +24,7 @@ exports.fallbackStore = {
     branches: [],
     users: [],
     transferRequests: [],
+    auditLogs: [],
     settings: {
         companyName: 'Shree Lakshmi Bhavan',
         tagline: 'Staff Salary & Attendance Manager',

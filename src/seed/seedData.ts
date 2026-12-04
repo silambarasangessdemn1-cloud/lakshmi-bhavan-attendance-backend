@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import { SettingsModel } from '../models/Settings.js';
 import { BranchModel } from '../models/Branch.js';
 import { UserModel } from '../models/User.js';
+import { StaffModel } from '../models/Staff.js';
 import { isUsingFallback, fallbackStore, saveFallbackToDisk } from '../config/db.js';
 import { defaultSettings } from '../controllers/settingsController.js';
 
@@ -49,6 +50,29 @@ export async function seedInitialData() {
         console.log('[Seed] Initialized Master Super Admin into fallback store.');
       }
 
+      // Controlled migration: flag any legacy 128-D face-api.js records for re-enrollment
+      if (Array.isArray(fallbackStore.staff)) {
+        let migrated = 0;
+        fallbackStore.staff = fallbackStore.staff.map((s) => {
+          const hasLegacy =
+            (Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0) ||
+            (Array.isArray(s.faceDescriptor) && s.faceDescriptor.length > 0);
+          if (hasLegacy && !s.faceModelName) {
+            migrated++;
+            return {
+              ...s,
+              faceEnrolled: false,
+              faceEnrollmentStatus: 'pending_reenrollment',
+              faceTemplateCount: 0,
+            };
+          }
+          return s;
+        });
+        if (migrated > 0) {
+          console.log(`[Migration] Flagged ${migrated} legacy face-api.js staff record(s) as pending_reenrollment.`);
+        }
+      }
+
       saveFallbackToDisk();
       return;
     }
@@ -73,6 +97,34 @@ export async function seedInitialData() {
     if (!superAdminExists) {
       await UserModel.create(defaultSuperAdmin);
       console.log('[Seed] Seeded master Super Admin (username: superadmin, pass: admin123).');
+    }
+
+    // Controlled biometric migration: prevent legacy 128-D face-api.js vectors from ever being used by InsightFace
+    const legacyMig = await StaffModel.updateMany(
+      {
+        $and: [
+          { $or: [{ faceModelName: { $exists: false } }, { faceModelName: '' }] },
+          {
+            $or: [
+              { faceDescriptors: { $exists: true, $not: { $size: 0 } } },
+              { faceDescriptor: { $exists: true, $not: { $size: 0 } } },
+              { faceEnrolled: true },
+            ],
+          },
+        ],
+      },
+      {
+        $set: {
+          faceEnrolled: false,
+          faceEnrollmentStatus: 'pending_reenrollment',
+          faceTemplateCount: 0,
+        },
+      }
+    );
+    if (legacyMig.modifiedCount > 0) {
+      console.log(
+        `[Migration] Flagged ${legacyMig.modifiedCount} legacy face-api.js staff document(s) for InsightFace re-enrollment.`
+      );
     }
   } catch (err: any) {
     console.warn('[Seed] Notice on data initialization:', err.message);

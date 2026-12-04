@@ -4,6 +4,13 @@ import { AttendanceModel } from '../models/Attendance.js';
 import { PaymentModel } from '../models/Payment.js';
 import { LoanAdvanceModel } from '../models/LoanAdvance.js';
 import { isUsingFallback, fallbackStore, saveFallbackToDisk } from '../config/db.js';
+import { encryptEmbeddings } from '../services/biometricCrypto.js';
+import {
+  generateEnrollmentEmbedding,
+  getRecognitionServiceConfig,
+  RecognitionServiceError,
+} from '../services/faceRecognition.service.js';
+import { issueLivenessChallenge } from '../services/challengeStore.js';
 
 function findFallbackStaffIndexById(id: string): number {
   const normalized = (id || '').trim().toLowerCase();
@@ -11,11 +18,16 @@ function findFallbackStaffIndexById(id: string): number {
   return fallbackStore.staff.findIndex((s) => (s.id || '').trim().toLowerCase() === normalized);
 }
 
+const BIOMETRIC_EXCLUSION_SELECT =
+  '-faceDescriptor -faceDescriptors -faceEmbeddings -faceEmbeddingsEncrypted';
+
 function stripBiometrics(staffDoc: any) {
   if (!staffDoc) return staffDoc;
   const plain = typeof staffDoc.toObject === 'function' ? staffDoc.toObject() : { ...staffDoc };
   delete plain.faceDescriptor;
   delete plain.faceDescriptors;
+  delete plain.faceEmbeddings;
+  delete plain.faceEmbeddingsEncrypted;
   return plain;
 }
 
@@ -47,7 +59,7 @@ export const getStaff = async (req: Request, res: Response) => {
       query.branchId = filterBranchId;
     }
 
-    const staff = await StaffModel.find(query).select('-faceDescriptor -faceDescriptors').sort({ createdAt: -1 });
+    const staff = await StaffModel.find(query).select(BIOMETRIC_EXCLUSION_SELECT).sort({ createdAt: -1 });
     res.json({ success: true, count: staff.length, data: staff });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
@@ -62,7 +74,9 @@ export const getStaffById = async (req: Request, res: Response) => {
       if (idx === -1) return res.status(404).json({ success: false, message: 'Staff member not found' });
       return res.json({ success: true, data: stripBiometrics(fallbackStore.staff[idx]) });
     }
-    const staff = await StaffModel.findOne({ id: id.trim() }).select('-faceDescriptor -faceDescriptors').collation({ locale: 'en', strength: 2 });
+    const staff = await StaffModel.findOne({ id: id.trim() })
+      .select(BIOMETRIC_EXCLUSION_SELECT)
+      .collation({ locale: 'en', strength: 2 });
     if (!staff) return res.status(404).json({ success: false, message: 'Staff member not found' });
     res.json({ success: true, data: staff });
   } catch (error: any) {
@@ -125,7 +139,13 @@ export const updateStaff = async (req: Request, res: Response) => {
     const {
       faceDescriptor: _ignoredDesc,
       faceDescriptors: _ignoredDescs,
+      faceEmbeddings: _ignoredEmb,
+      faceEmbeddingsEncrypted: _ignoredEnc,
       faceEnrolled: _ignoredEnrolled,
+      faceModelName: _ignoredModelName,
+      faceModelVersion: _ignoredModelVer,
+      faceEnrollmentStatus: _ignoredStatus,
+      faceTemplateCount: _ignoredCount,
       ...updates
     } = req.body || {};
     const newId = updates.id ? updates.id.trim() : id;
@@ -166,7 +186,7 @@ export const updateStaff = async (req: Request, res: Response) => {
 
     const updated = await StaffModel.findOneAndUpdate({ id: id.trim() }, { ...updates, id: newId }, { new: true })
       .collation({ locale: 'en', strength: 2 })
-      .select('-faceDescriptor -faceDescriptors');
+      .select(BIOMETRIC_EXCLUSION_SELECT);
     if (!updated) return res.status(404).json({ success: false, message: 'Staff member not found.' });
 
     if (newId !== id.trim()) {
@@ -205,29 +225,7 @@ export const deleteStaff = async (req: Request, res: Response) => {
   }
 };
 
-function isValid128Vector(vec: unknown): vec is number[] {
-  if (!Array.isArray(vec) || vec.length !== 128) return false;
-  let sqSum = 0;
-  for (let i = 0; i < 128; i++) {
-    const n = vec[i];
-    if (typeof n !== 'number' || !Number.isFinite(n)) return false;
-    sqSum += n * n;
-  }
-  return Math.sqrt(sqSum) > 0.1;
-}
-
-function extractStaffFaceTemplates(s: any): number[][] {
-  if (Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0) {
-    const valid = s.faceDescriptors.filter(isValid128Vector);
-    if (valid.length > 0) return valid;
-  }
-  if (isValid128Vector(s.faceDescriptor)) {
-    return [s.faceDescriptor];
-  }
-  return [];
-}
-
-export const getStaffFaceDescriptors = async (req: Request, res: Response) => {
+export const getFaceChallenge = async (req: Request, res: Response) => {
   try {
     const user = req.user;
     if (!user) {
@@ -242,61 +240,60 @@ export const getStaffFaceDescriptors = async (req: Request, res: Response) => {
       filterBranchId = requestedBranchId;
     }
 
+    const { modelName, modelVersion } = getRecognitionServiceConfig();
+
+    let activeEnrolledCount = 0;
+    let pendingReenrollmentCount = 0;
+
     if (isUsingFallback()) {
       let list = fallbackStore.staff || [];
-      list = list.filter((s) => s.status !== 'inactive' && s.faceEnrolled);
+      list = list.filter((s) => s.status !== 'inactive');
       if (filterBranchId) {
         list = list.filter((s) => s.branchId === filterBranchId);
       }
-      const data = list
-        .map((s) => {
-          const templates = extractStaffFaceTemplates(s);
-          if (templates.length === 0) return null;
-          return {
-            id: s.id,
-            name: s.name,
-            branchId: s.branchId,
-            photo: s.photo || '',
-            faceDescriptor: templates[0],
-            faceDescriptors: templates,
-          };
-        })
-        .filter(Boolean);
-      return res.json({ success: true, count: data.length, data });
+      activeEnrolledCount = list.filter(
+        (s) =>
+          s.faceEnrolled === true &&
+          s.faceEnrollmentStatus === 'enrolled' &&
+          s.faceModelName === modelName &&
+          s.faceModelVersion === modelVersion
+      ).length;
+      pendingReenrollmentCount = list.filter(
+        (s) => s.faceEnrollmentStatus === 'pending_reenrollment'
+      ).length;
+    } else {
+      const baseQuery: any = { status: { $ne: 'inactive' } };
+      if (filterBranchId) baseQuery.branchId = filterBranchId;
+
+      const [enrolledCnt, pendingCnt] = await Promise.all([
+        StaffModel.countDocuments({
+          ...baseQuery,
+          faceEnrolled: true,
+          faceEnrollmentStatus: 'enrolled',
+          faceModelName: modelName,
+          faceModelVersion: modelVersion,
+        }),
+        StaffModel.countDocuments({
+          ...baseQuery,
+          faceEnrollmentStatus: 'pending_reenrollment',
+        }),
+      ]);
+      activeEnrolledCount = enrolledCnt;
+      pendingReenrollmentCount = pendingCnt;
     }
 
-    const query: any = {
-      status: { $ne: 'inactive' },
-      faceEnrolled: true,
-      $or: [
-        { faceDescriptors: { $exists: true, $not: { $size: 0 } } },
-        { faceDescriptor: { $exists: true, $not: { $size: 0 } } },
-      ],
-    };
-    if (filterBranchId) {
-      query.branchId = filterBranchId;
-    }
+    const challenge = issueLivenessChallenge(user.id, filterBranchId || 'all');
 
-    const rawList = await StaffModel.find(query)
-      .select('id name branchId photo faceDescriptor faceDescriptors')
-      .lean();
-
-    const data = rawList
-      .map((s) => {
-        const templates = extractStaffFaceTemplates(s);
-        if (templates.length === 0) return null;
-        return {
-          id: s.id,
-          name: s.name,
-          branchId: s.branchId,
-          photo: s.photo || '',
-          faceDescriptor: templates[0],
-          faceDescriptors: templates,
-        };
-      })
-      .filter(Boolean);
-
-    res.json({ success: true, count: data.length, data });
+    res.json({
+      success: true,
+      data: {
+        ...challenge,
+        activeEnrolledCount,
+        pendingReenrollmentCount,
+        modelName,
+        modelVersion,
+      },
+    });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -310,108 +307,140 @@ export const enrollStaffFace = async (req: Request, res: Response) => {
     }
 
     const { id } = req.params;
-    const { descriptor, descriptors } = req.body;
+    const rawImages = Array.isArray(req.body?.images)
+      ? req.body.images
+      : typeof req.body?.imageBase64 === 'string'
+      ? [req.body.imageBase64]
+      : [];
 
-    // Support both multi-template array ({ descriptors: number[][] }) and legacy single vector ({ descriptor: number[] })
-    let candidateList: unknown[] = [];
-    if (Array.isArray(descriptors) && descriptors.length > 0) {
-      candidateList = descriptors.slice(0, 6);
-    } else if (Array.isArray(descriptor)) {
-      candidateList = [descriptor];
-    }
+    const images: string[] = rawImages
+      .filter((img: unknown): img is string => typeof img === 'string' && img.trim().length > 32)
+      .slice(0, 6);
 
-    if (candidateList.length === 0 || !candidateList.every(isValid128Vector)) {
+    if (images.length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'Invalid face descriptor(s). Expected valid non-zero 128-dimensional vectors.',
+        message: 'At least one captured face image (imageBase64 / images[]) is required for InsightFace enrollment.',
       });
     }
 
-    const validDescriptors = candidateList as number[][];
-    const primaryDescriptor = validDescriptors[0];
-
+    // 1. Verify employee exists, is active, and belongs to authorized branch before calling Python service
+    let targetStaff: any = null;
+    let fallbackIdx = -1;
     if (isUsingFallback()) {
-      const idx = findFallbackStaffIndexById(id);
-      if (idx === -1) {
+      fallbackIdx = findFallbackStaffIndexById(id);
+      if (fallbackIdx === -1) {
         return res.status(404).json({ success: false, message: 'Staff member not found.' });
       }
-
-      const target = fallbackStore.staff[idx];
-      if (target.status === 'inactive') {
-        return res.status(400).json({
-          success: false,
-          message: `Cannot enroll face for inactive staff member "${target.name}". Set their status to Active first.`,
-        });
+      targetStaff = fallbackStore.staff[fallbackIdx];
+    } else {
+      targetStaff = await StaffModel.findOne({ id: id.trim() }).collation({ locale: 'en', strength: 2 });
+      if (!targetStaff) {
+        return res.status(404).json({ success: false, message: 'Staff member not found.' });
       }
-
-      if (user.role !== 'superadmin' && user.branchId && target.branchId !== user.branchId) {
-        return res.status(403).json({
-          success: false,
-          message: 'Forbidden. You cannot manage staff outside your branch.',
-        });
-      }
-
-      fallbackStore.staff[idx] = {
-        ...target,
-        faceDescriptor: primaryDescriptor,
-        faceDescriptors: validDescriptors,
-        faceEnrolled: true,
-      };
-      saveFallbackToDisk();
-
-      // Verify persisted fallback state immediately
-      const verified = fallbackStore.staff[idx];
-      const verifiedTemplates = verified ? extractStaffFaceTemplates(verified) : [];
-      if (!verified || !verified.faceEnrolled || verifiedTemplates.length !== validDescriptors.length) {
-        return res.status(500).json({
-          success: false,
-          message: 'Face enrollment failed persistence verification in fallback storage.',
-        });
-      }
-
-      return res.json({
-        success: true,
-        message: `Face enrolled successfully (${verifiedTemplates.length} template${verifiedTemplates.length > 1 ? 's' : ''}).`,
-        data: {
-          id: verified.id,
-          name: verified.name,
-          branchId: verified.branchId || '',
-          faceEnrolled: true,
-          templateCount: verifiedTemplates.length,
-        },
-      });
     }
 
-    const staff = await StaffModel.findOne({ id: id.trim() }).collation({ locale: 'en', strength: 2 });
-    if (!staff) {
-      return res.status(404).json({ success: false, message: 'Staff member not found.' });
-    }
-
-    if (staff.status === 'inactive') {
+    if (targetStaff.status === 'inactive') {
       return res.status(400).json({
         success: false,
-        message: `Cannot enroll face for inactive staff member "${staff.name}". Set their status to Active first.`,
+        message: `Cannot enroll face for inactive staff member "${targetStaff.name}". Set their status to Active first.`,
       });
     }
 
-    if (user.role !== 'superadmin' && user.branchId && staff.branchId !== user.branchId) {
+    if (user.role !== 'superadmin' && user.branchId && targetStaff.branchId !== user.branchId) {
       return res.status(403).json({
         success: false,
         message: 'Forbidden. You cannot manage staff outside your branch.',
       });
     }
 
-    staff.faceDescriptor = primaryDescriptor;
-    staff.faceDescriptors = validDescriptors;
-    staff.faceEnrolled = true;
-    await staff.save();
+    // 2. Generate InsightFace embeddings for each sample image through private Python service
+    const embeddings: number[][] = [];
+    let resolvedModelName = '';
+    let resolvedModelVersion = '';
 
-    // Verify persisted MongoDB state immediately by re-reading saved templates
-    const verified = await StaffModel.findOne({ id: staff.id })
-      .select('id name branchId status faceEnrolled faceDescriptor faceDescriptors')
+    for (let idx = 0; idx < images.length; idx++) {
+      const enrollRes = await generateEnrollmentEmbedding(targetStaff.id, images[idx]);
+      resolvedModelName = enrollRes.modelName;
+      resolvedModelVersion = enrollRes.modelVersion;
+      embeddings.push(enrollRes.embedding);
+    }
+
+    // Check internal consistency across captured samples (reject swapped-person captures)
+    if (embeddings.length > 1) {
+      const ref = embeddings[0];
+      for (let i = 1; i < embeddings.length; i++) {
+        let dot = 0;
+        for (let k = 0; k < ref.length; k++) {
+          dot += ref[k] * embeddings[i][k];
+        }
+        if (dot < 0.30) {
+          return res.status(400).json({
+            success: false,
+            message: `Captured pose sample ${i + 1} did not match Step 1 (similarity ${dot.toFixed(2)}). Keep the same employee in frame for all poses.`,
+          });
+        }
+      }
+    }
+
+    // 3. Encrypt embeddings at rest and persist with model metadata
+    const storagePayload = encryptEmbeddings(embeddings);
+    const now = new Date();
+
+    if (isUsingFallback()) {
+      const current = fallbackStore.staff[fallbackIdx];
+      const nextDoc = {
+        ...current,
+        faceEmbeddingsEncrypted: storagePayload.encrypted,
+        faceEmbeddings: storagePayload.plain,
+        faceModelName: resolvedModelName,
+        faceModelVersion: resolvedModelVersion,
+        faceEnrollmentStatus: 'enrolled',
+        faceTemplateCount: embeddings.length,
+        faceEnrolled: true,
+        faceEnrolledAt: current.faceEnrolledAt || now,
+        faceUpdatedAt: now,
+      };
+      delete nextDoc.faceDescriptor;
+      delete nextDoc.faceDescriptors;
+
+      fallbackStore.staff[fallbackIdx] = nextDoc;
+      saveFallbackToDisk();
+
+      return res.json({
+        success: true,
+        message: `Face enrolled with ${resolvedModelName} (${embeddings.length} sample${embeddings.length > 1 ? 's' : ''}).`,
+        data: {
+          id: nextDoc.id,
+          name: nextDoc.name,
+          branchId: nextDoc.branchId || '',
+          faceEnrolled: true,
+          faceEnrollmentStatus: 'enrolled',
+          faceModelName: resolvedModelName,
+          faceModelVersion: resolvedModelVersion,
+          templateCount: embeddings.length,
+        },
+      });
+    }
+
+    targetStaff.faceDescriptor = undefined;
+    targetStaff.faceDescriptors = undefined;
+    targetStaff.faceEmbeddingsEncrypted = storagePayload.encrypted;
+    targetStaff.faceEmbeddings = storagePayload.plain;
+    targetStaff.faceModelName = resolvedModelName;
+    targetStaff.faceModelVersion = resolvedModelVersion;
+    targetStaff.faceEnrollmentStatus = 'enrolled';
+    targetStaff.faceTemplateCount = embeddings.length;
+    targetStaff.faceEnrolled = true;
+    targetStaff.faceEnrolledAt = targetStaff.faceEnrolledAt || now;
+    targetStaff.faceUpdatedAt = now;
+    await targetStaff.save();
+
+    const verified = await StaffModel.findOne({ id: targetStaff.id })
+      .select('id name branchId faceEnrolled faceEnrollmentStatus faceModelName faceModelVersion faceTemplateCount')
       .lean();
-    const verifiedTemplates = verified ? extractStaffFaceTemplates(verified) : [];
-    if (!verified || !verified.faceEnrolled || verifiedTemplates.length !== validDescriptors.length) {
+
+    if (!verified || !verified.faceEnrolled || (verified.faceTemplateCount || 0) !== embeddings.length) {
       return res.status(500).json({
         success: false,
         message: 'Face enrollment was saved but failed database read-back verification.',
@@ -420,16 +449,22 @@ export const enrollStaffFace = async (req: Request, res: Response) => {
 
     res.json({
       success: true,
-      message: `Face enrolled successfully (${verifiedTemplates.length} template${verifiedTemplates.length > 1 ? 's' : ''}).`,
+      message: `Face enrolled with ${resolvedModelName} (${embeddings.length} sample${embeddings.length > 1 ? 's' : ''}).`,
       data: {
         id: verified.id,
         name: verified.name,
         branchId: verified.branchId || '',
         faceEnrolled: true,
-        templateCount: verifiedTemplates.length,
+        faceEnrollmentStatus: verified.faceEnrollmentStatus,
+        faceModelName: verified.faceModelName,
+        faceModelVersion: verified.faceModelVersion,
+        templateCount: verified.faceTemplateCount,
       },
     });
   } catch (error: any) {
+    if (error instanceof RecognitionServiceError) {
+      return res.status(error.statusCode).json({ success: false, message: error.message });
+    }
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -458,6 +493,12 @@ export const deleteStaffFace = async (req: Request, res: Response) => {
 
       delete fallbackStore.staff[idx].faceDescriptor;
       delete fallbackStore.staff[idx].faceDescriptors;
+      delete fallbackStore.staff[idx].faceEmbeddings;
+      delete fallbackStore.staff[idx].faceEmbeddingsEncrypted;
+      fallbackStore.staff[idx].faceModelName = '';
+      fallbackStore.staff[idx].faceModelVersion = '';
+      fallbackStore.staff[idx].faceEnrollmentStatus = 'not_enrolled';
+      fallbackStore.staff[idx].faceTemplateCount = 0;
       fallbackStore.staff[idx].faceEnrolled = false;
       saveFallbackToDisk();
 
@@ -482,13 +523,19 @@ export const deleteStaffFace = async (req: Request, res: Response) => {
 
     staff.faceDescriptor = undefined;
     staff.faceDescriptors = undefined;
+    staff.faceEmbeddings = undefined;
+    staff.faceEmbeddingsEncrypted = undefined;
+    staff.faceModelName = '';
+    staff.faceModelVersion = '';
+    staff.faceEnrollmentStatus = 'not_enrolled';
+    staff.faceTemplateCount = 0;
     staff.faceEnrolled = false;
     await staff.save();
 
     res.json({
       success: true,
       message: 'Face registration deleted successfully.',
-      data: { id, faceEnrolled: false },
+      data: { id: staff.id, faceEnrolled: false },
     });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });

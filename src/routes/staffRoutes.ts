@@ -5,7 +5,7 @@ import {
   createStaff,
   updateStaff,
   deleteStaff,
-  getStaffFaceDescriptors,
+  getFaceChallenge,
   enrollStaffFace,
   deleteStaffFace,
 } from '../controllers/staffController.js';
@@ -16,7 +16,7 @@ const router = Router();
 router.use(optionalAuth);
 
 router.get('/', getStaff);
-router.get('/face-descriptors', getStaffFaceDescriptors);
+router.get('/face-challenge', getFaceChallenge);
 router.get('/:id', getStaffById);
 router.post('/', createStaff);
 router.put('/:id', updateStaff);

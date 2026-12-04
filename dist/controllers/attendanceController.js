@@ -1,9 +1,13 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.markFaceAttendance = exports.deleteAttendance = exports.markAllPresentForDate = exports.replaceDateAttendance = exports.saveBulkAttendance = exports.saveAttendanceRecord = exports.getAttendance = void 0;
+exports.markFaceAttendanceDeprecated = exports.verifyAndMarkFaceAttendance = exports.deleteAttendance = exports.markAllPresentForDate = exports.replaceDateAttendance = exports.saveBulkAttendance = exports.saveAttendanceRecord = exports.getAttendance = void 0;
 const Attendance_js_1 = require("../models/Attendance.js");
 const Staff_js_1 = require("../models/Staff.js");
 const db_js_1 = require("../config/db.js");
+const biometricCrypto_js_1 = require("../services/biometricCrypto.js");
+const challengeStore_js_1 = require("../services/challengeStore.js");
+const faceRecognition_service_js_1 = require("../services/faceRecognition.service.js");
+const attendance_service_js_1 = require("../services/attendance.service.js");
 const getAttendance = async (req, res) => {
     try {
         const { date, month, staffId } = req.query;
@@ -191,253 +195,207 @@ const deleteAttendance = async (req, res) => {
     }
 };
 exports.deleteAttendance = deleteAttendance;
-function getCurrentServerDateTime() {
-    const now = new Date();
-    let dateParts;
-    let timeParts;
-    try {
-        dateParts = new Intl.DateTimeFormat('en-CA', {
-            timeZone: 'Asia/Kolkata',
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-        }).format(now);
-        timeParts = new Intl.DateTimeFormat('en-GB', {
-            timeZone: 'Asia/Kolkata',
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-        }).format(now);
-    }
-    catch {
-        dateParts = now.toISOString().slice(0, 10);
-        timeParts = now.toTimeString().slice(0, 5);
-    }
-    return { date: dateParts, time: timeParts, timestamp: now.getTime() };
-}
-function parseTimeToMinutes(timeStr) {
-    if (!timeStr)
-        return 0;
-    const [h, m] = timeStr.split(':').map(Number);
-    return (h || 0) * 60 + (m || 0);
-}
-const markFaceAttendance = async (req, res) => {
+const verifyAndMarkFaceAttendance = async (req, res) => {
     try {
         const user = req.user;
         if (!user) {
             return res.status(401).json({ success: false, message: 'Authentication required. Admin access required.' });
         }
-        const { staffId, action = 'auto', overrideStatus = false } = req.body;
-        if (!staffId) {
-            return res.status(400).json({ success: false, message: 'staffId is required.' });
-        }
-        // 1. Verify staff exists and is active
-        const normalizedStaffId = String(staffId).trim();
-        let staff = null;
-        if ((0, db_js_1.isUsingFallback)()) {
-            staff = db_js_1.fallbackStore.staff.find((s) => (s.id || '').trim().toLowerCase() === normalizedStaffId.toLowerCase());
-        }
-        else {
-            staff = await Staff_js_1.StaffModel.findOne({ id: normalizedStaffId }).collation({ locale: 'en', strength: 2 });
-        }
-        if (!staff) {
-            return res.status(404).json({ success: false, message: `Staff member "${normalizedStaffId}" not found.` });
-        }
-        const canonicalStaffId = staff.id;
-        if (staff.status === 'inactive') {
-            return res.status(400).json({ success: false, message: `Staff member "${staff.name}" (${canonicalStaffId}) is inactive.` });
-        }
-        // 2. Verify branch authorization
-        if (user.role !== 'superadmin' && user.branchId && staff.branchId && staff.branchId !== user.branchId) {
-            return res.status(403).json({
-                success: false,
-                message: 'Forbidden. You cannot mark attendance for staff belonging to another branch.',
-            });
-        }
-        // 3. Current authoritative server time & date
-        const { date, time: currentTime } = getCurrentServerDateTime();
-        const currentMins = parseTimeToMinutes(currentTime);
-        // 4. Fetch existing attendance for this staff and date
-        let existing = null;
-        if ((0, db_js_1.isUsingFallback)()) {
-            existing = db_js_1.fallbackStore.attendance.find((a) => a.staffId === canonicalStaffId && a.date === date);
-        }
-        else {
-            existing = await Attendance_js_1.AttendanceModel.findOne({ staffId: canonicalStaffId, date });
-        }
-        // Case A: Record already exists
-        if (existing) {
-            // Check conflict with manually set absent / leave
-            if ((existing.status === 'absent' || existing.status === 'leave') && !overrideStatus) {
-                return res.status(409).json({
-                    success: false,
-                    conflict: true,
-                    currentStatus: existing.status,
-                    message: `${staff.name} is currently marked as "${existing.status.toUpperCase()}". Confirm override to mark Present?`,
-                });
-            }
-            // If already both in and out are recorded
-            if (existing.inTime && existing.outTime && existing.status === 'present') {
-                return res.json({
-                    success: true,
-                    alreadyCompleted: true,
-                    actionTaken: 'none',
-                    message: `Today's attendance already completed for ${staff.name} (In: ${existing.inTime}, Out: ${existing.outTime}).`,
-                    data: existing,
-                    staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
-                });
-            }
-            // Check debouncing & In-Only protection when already checked in
-            if (existing.inTime && !existing.outTime) {
-                if (action === 'check-in') {
-                    return res.json({
-                        success: true,
-                        alreadyCompleted: true,
-                        actionTaken: 'none',
-                        message: `${staff.name} is already checked in today at ${existing.inTime}.`,
-                        data: existing,
-                        staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
-                    });
-                }
-                const inMins = parseTimeToMinutes(existing.inTime);
-                const diffMins = currentMins - inMins;
-                if (diffMins >= 0 && diffMins < 2 && action !== 'check-out') {
-                    return res.status(400).json({
-                        success: false,
-                        duplicateBlocked: true,
-                        message: `Check-in for ${staff.name} was recorded just now at ${existing.inTime}. Please wait at least 2 minutes before checking out.`,
-                        data: existing,
-                    });
-                }
-                // Record Check-Out
-                const updatedNotes = existing.notes
-                    ? `${existing.notes} | Face Verified Check-Out`
-                    : 'Face Verified Check-Out';
-                const updatedPayload = {
-                    ...existing,
-                    outTime: currentTime,
-                    verificationMode: 'face',
-                    notes: updatedNotes,
-                };
-                if ((0, db_js_1.isUsingFallback)()) {
-                    const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === canonicalStaffId && a.date === date);
-                    db_js_1.fallbackStore.attendance[idx] = updatedPayload;
-                    (0, db_js_1.saveFallbackToDisk)();
-                    return res.json({
-                        success: true,
-                        actionTaken: 'check-out',
-                        recordedTime: currentTime,
-                        message: `Check-Out recorded for ${staff.name} at ${currentTime}.`,
-                        data: updatedPayload,
-                        staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
-                    });
-                }
-                existing.outTime = currentTime;
-                existing.verificationMode = 'face';
-                existing.notes = updatedNotes;
-                await existing.save();
-                return res.json({
-                    success: true,
-                    actionTaken: 'check-out',
-                    recordedTime: existing.outTime || currentTime,
-                    message: `Check-Out recorded for ${staff.name} at ${currentTime}.`,
-                    data: existing,
-                    staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
-                });
-            }
-            // If existing had no inTime (or was overridden from absent/leave)
-            if (action === 'check-out' && !existing.inTime) {
-                return res.status(400).json({
-                    success: false,
-                    message: `No check-in recorded yet for ${staff.name} today. Switch to Smart Auto or In Only to check in first.`,
-                });
-            }
-            const wasAbsentOrLeave = existing.status === 'absent' || existing.status === 'leave';
-            const overrideNote = wasAbsentOrLeave
-                ? `Face Check-In (Overrode ${existing.status})`
-                : 'Face Verified Check-In';
-            const updatedPayload = {
-                ...existing,
-                status: 'present',
-                inTime: currentTime,
-                outTime: wasAbsentOrLeave ? '' : existing.outTime || '',
-                verificationMode: 'face',
-                notes: existing.notes ? `${existing.notes} | ${overrideNote}` : overrideNote,
-            };
-            if ((0, db_js_1.isUsingFallback)()) {
-                const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === canonicalStaffId && a.date === date);
-                db_js_1.fallbackStore.attendance[idx] = updatedPayload;
-                (0, db_js_1.saveFallbackToDisk)();
-                return res.json({
-                    success: true,
-                    actionTaken: 'check-in',
-                    recordedTime: currentTime,
-                    message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
-                    data: updatedPayload,
-                    staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
-                });
-            }
-            existing.status = 'present';
-            existing.inTime = currentTime;
-            if (wasAbsentOrLeave) {
-                existing.outTime = '';
-            }
-            existing.verificationMode = 'face';
-            existing.notes = updatedPayload.notes;
-            await existing.save();
-            return res.json({
-                success: true,
-                actionTaken: 'check-in',
-                recordedTime: existing.inTime || currentTime,
-                message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
-                data: existing,
-                staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
-            });
-        }
-        // Case B: No attendance record exists today
-        if (action === 'check-out') {
+        const { imageBase64, branchId: requestedBranchId = '', action = 'auto', overrideStatus = false, challengeNonce = '', challengeVerified = false, } = req.body || {};
+        // 1. Validate single-use liveness challenge nonce (anti-replay + active liveness proof)
+        if (!challengeVerified) {
             return res.status(400).json({
                 success: false,
-                message: `No check-in recorded yet for ${staff.name} today. Switch to Smart Auto or In Only to check in first.`,
+                matched: false,
+                rejectionReason: 'CLIENT_LIVENESS_NOT_VERIFIED',
+                message: 'Active liveness check did not complete. Follow the camera prompt and try again.',
             });
         }
-        const newRecordId = `att-${canonicalStaffId}-${date}`;
-        const newRecord = {
-            id: newRecordId,
-            staffId: canonicalStaffId,
-            branchId: staff.branchId || '',
-            date,
-            status: 'present',
-            inTime: currentTime,
-            outTime: '',
-            ot: 0,
-            verificationMode: 'face',
-            notes: 'Face Verified Check-In',
-        };
+        const nonceCheck = (0, challengeStore_js_1.consumeLivenessChallenge)(String(challengeNonce), user.id);
+        if (!nonceCheck.valid) {
+            return res.status(400).json({
+                success: false,
+                matched: false,
+                rejectionReason: 'INVALID_OR_REPLAYED_CHALLENGE',
+                message: nonceCheck.reason || 'Verification session expired. Please scan again.',
+            });
+        }
+        // 2. Validate captured frame payload
+        if (typeof imageBase64 !== 'string' || imageBase64.trim().length < 64) {
+            return res.status(400).json({
+                success: false,
+                matched: false,
+                rejectionReason: 'INVALID_IMAGE',
+                message: 'A valid captured camera frame is required for verification.',
+            });
+        }
+        // 3. Enforce authorized branch isolation
+        let filterBranchId = '';
+        if (user.role !== 'superadmin' && user.branchId) {
+            filterBranchId = user.branchId;
+        }
+        else if (requestedBranchId && requestedBranchId !== 'all') {
+            filterBranchId = String(requestedBranchId).trim();
+        }
+        const { modelName, modelVersion } = (0, faceRecognition_service_js_1.getRecognitionServiceConfig)();
+        // 4. Fetch authorized active enrolled employees matching the active InsightFace model version
+        let rawStaffList = [];
         if ((0, db_js_1.isUsingFallback)()) {
-            db_js_1.fallbackStore.attendance.push(newRecord);
-            (0, db_js_1.saveFallbackToDisk)();
-            return res.json({
-                success: true,
-                actionTaken: 'check-in',
-                recordedTime: currentTime,
-                message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
-                data: newRecord,
-                staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+            rawStaffList = (db_js_1.fallbackStore.staff || []).filter((s) => {
+                if (s.status === 'inactive' || !s.faceEnrolled)
+                    return false;
+                if (s.faceEnrollmentStatus !== 'enrolled')
+                    return false;
+                if (s.faceModelName !== modelName || s.faceModelVersion !== modelVersion)
+                    return false;
+                if (filterBranchId && s.branchId !== filterBranchId)
+                    return false;
+                return true;
             });
         }
-        const created = await Attendance_js_1.AttendanceModel.findOneAndUpdate({ staffId: canonicalStaffId, date }, newRecord, { upsert: true, new: true, setDefaultsOnInsert: true });
-        res.json({
-            success: true,
-            actionTaken: 'check-in',
-            recordedTime: created.inTime || currentTime,
-            message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
-            data: created,
-            staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+        else {
+            const query = {
+                status: { $ne: 'inactive' },
+                faceEnrolled: true,
+                faceEnrollmentStatus: 'enrolled',
+                faceModelName: modelName,
+                faceModelVersion: modelVersion,
+            };
+            if (filterBranchId) {
+                query.branchId = filterBranchId;
+            }
+            rawStaffList = await Staff_js_1.StaffModel.find(query)
+                .select('id name branchId designation photo status faceEmbeddings faceEmbeddingsEncrypted faceModelName faceModelVersion')
+                .lean();
+        }
+        const staffById = new Map();
+        const candidates = [];
+        for (const s of rawStaffList) {
+            const vectors = (0, biometricCrypto_js_1.decryptEmbeddings)(s).filter((v) => (0, faceRecognition_service_js_1.isValidEmbeddingVector)(v));
+            if (vectors.length > 0) {
+                staffById.set(s.id, s);
+                candidates.push({ employeeId: s.id, embeddings: vectors });
+            }
+        }
+        if (candidates.length === 0) {
+            await (0, attendance_service_js_1.recordFaceAuditLog)({
+                staffId: 'unknown',
+                branchId: filterBranchId || 'all',
+                matched: false,
+                similarity: 0,
+                livenessPassed: false,
+                challengeVerified: Boolean(challengeVerified),
+                actionAttempted: action,
+                actionTaken: 'none',
+                rejectionReason: 'NO_INSIGHTFACE_ENROLLED_EMPLOYEES',
+                modelName,
+                modelVersion,
+                performedByUserId: user.id,
+            });
+            return res.status(400).json({
+                success: false,
+                matched: false,
+                rejectionReason: 'NO_INSIGHTFACE_ENROLLED_EMPLOYEES',
+                message: 'No employees have completed InsightFace registration in this branch yet.',
+            });
+        }
+        // 5. Perform recognition exclusively in the private Python InsightFace service
+        const recognition = await (0, faceRecognition_service_js_1.verifyFaceAgainstCandidates)(imageBase64, candidates, Boolean(challengeVerified));
+        if (!recognition.matched || !recognition.employeeId) {
+            await (0, attendance_service_js_1.recordFaceAuditLog)({
+                staffId: 'unknown',
+                branchId: filterBranchId || 'all',
+                matched: false,
+                similarity: recognition.similarity || 0,
+                livenessPassed: Boolean(recognition.liveness?.passed),
+                challengeVerified: Boolean(challengeVerified),
+                actionAttempted: action,
+                actionTaken: 'none',
+                rejectionReason: recognition.rejectionReason || 'NOT_RECOGNIZED',
+                modelName: recognition.modelName,
+                modelVersion: recognition.modelVersion,
+                performedByUserId: user.id,
+            });
+            return res.json({
+                success: false,
+                matched: false,
+                similarity: recognition.similarity,
+                rejectionReason: recognition.rejectionReason,
+                quality: recognition.quality,
+                liveness: recognition.liveness,
+                message: 'Employee not recognized.',
+            });
+        }
+        // 6. Never trust an unverified ID — ensure returned ID belongs to authorized branch roster
+        const matchedStaff = staffById.get(recognition.employeeId);
+        if (!matchedStaff) {
+            await (0, attendance_service_js_1.recordFaceAuditLog)({
+                staffId: recognition.employeeId,
+                branchId: filterBranchId || 'all',
+                matched: false,
+                similarity: recognition.similarity,
+                livenessPassed: Boolean(recognition.liveness?.passed),
+                challengeVerified: Boolean(challengeVerified),
+                actionAttempted: action,
+                actionTaken: 'none',
+                rejectionReason: 'UNAUTHORIZED_EMPLOYEE_MISMATCH',
+                modelName: recognition.modelName,
+                modelVersion: recognition.modelVersion,
+                performedByUserId: user.id,
+            });
+            return res.status(403).json({
+                success: false,
+                matched: false,
+                rejectionReason: 'UNAUTHORIZED_EMPLOYEE_MISMATCH',
+                message: 'Matched identity is not authorized in this branch.',
+            });
+        }
+        // 7. Apply authoritative attendance rules in Node.js + MongoDB
+        const attResult = await (0, attendance_service_js_1.applyVerifiedFaceAttendance)({
+            staff: matchedStaff,
+            user,
+            action,
+            overrideStatus: Boolean(overrideStatus),
+            similarity: recognition.similarity,
+        });
+        await (0, attendance_service_js_1.recordFaceAuditLog)({
+            staffId: matchedStaff.id,
+            branchId: matchedStaff.branchId || filterBranchId || '',
+            matched: true,
+            similarity: recognition.similarity,
+            livenessPassed: Boolean(recognition.liveness?.passed),
+            challengeVerified: Boolean(challengeVerified),
+            actionAttempted: action,
+            actionTaken: attResult.actionTaken,
+            rejectionReason: 'NONE',
+            modelName: recognition.modelName,
+            modelVersion: recognition.modelVersion,
+            performedByUserId: user.id,
+        });
+        return res.status(attResult.httpStatus).json({
+            ...attResult.body,
+            similarity: recognition.similarity,
+            liveness: recognition.liveness,
+            quality: recognition.quality,
         });
     }
     catch (error) {
+        if (error instanceof faceRecognition_service_js_1.RecognitionServiceError) {
+            return res.status(error.statusCode).json({
+                success: false,
+                matched: false,
+                rejectionReason: 'RECOGNITION_SERVICE_ERROR',
+                message: error.message,
+            });
+        }
         res.status(500).json({ success: false, message: error.message });
     }
 };
-exports.markFaceAttendance = markFaceAttendance;
+exports.verifyAndMarkFaceAttendance = verifyAndMarkFaceAttendance;
+const markFaceAttendanceDeprecated = (_req, res) => {
+    return res.status(410).json({
+        success: false,
+        message: 'Direct employeeId submission is disabled. Use /api/attendance/face-verify for server-verified recognition.',
+    });
+};
+exports.markFaceAttendanceDeprecated = markFaceAttendanceDeprecated;

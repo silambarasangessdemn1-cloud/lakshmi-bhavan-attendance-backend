@@ -1,5 +1,7 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
+export type FaceEnrollmentStatus = 'not_enrolled' | 'pending_reenrollment' | 'enrolled';
+
 export interface IStaff extends Document {
   id: string;
   name: string;
@@ -15,8 +17,18 @@ export interface IStaff extends Document {
   monthlyLoanDeduction?: number;
   autoLoanDeduct?: boolean;
   photo?: string;
+  // Legacy face-api.js 128-D fields kept read-only solely to detect & flag old records for re-enrollment
   faceDescriptor?: number[];
   faceDescriptors?: number[][];
+  // InsightFace / AuraFace 512-D versioned enrollment fields
+  faceEmbeddings?: number[][];
+  faceEmbeddingsEncrypted?: string;
+  faceModelName?: string;
+  faceModelVersion?: string;
+  faceEnrollmentStatus?: FaceEnrollmentStatus;
+  faceTemplateCount?: number;
+  faceEnrolledAt?: Date;
+  faceUpdatedAt?: Date;
   faceEnrolled?: boolean;
   aadhaarNumber?: string;
   aadhaarCard?: string; // Cloudinary image URL or Base64
@@ -47,6 +59,18 @@ const StaffSchema = new Schema<IStaff>(
     photo: { type: String, default: '' },
     faceDescriptor: { type: [Number], default: undefined },
     faceDescriptors: { type: [[Number]], default: undefined },
+    faceEmbeddings: { type: [[Number]], default: undefined },
+    faceEmbeddingsEncrypted: { type: String, default: undefined },
+    faceModelName: { type: String, default: '', trim: true },
+    faceModelVersion: { type: String, default: '', trim: true },
+    faceEnrollmentStatus: {
+      type: String,
+      enum: ['not_enrolled', 'pending_reenrollment', 'enrolled'],
+      default: 'not_enrolled',
+    },
+    faceTemplateCount: { type: Number, default: 0, min: 0 },
+    faceEnrolledAt: { type: Date, default: undefined },
+    faceUpdatedAt: { type: Date, default: undefined },
     faceEnrolled: { type: Boolean, default: false },
     aadhaarNumber: { type: String, default: '', trim: true },
     aadhaarCard: { type: String, default: '' },

@@ -6,7 +6,8 @@ import {
   replaceDateAttendance,
   markAllPresentForDate,
   deleteAttendance,
-  markFaceAttendance,
+  verifyAndMarkFaceAttendance,
+  markFaceAttendanceDeprecated,
 } from '../controllers/attendanceController.js';
 import { optionalAuth } from '../middleware/authMiddleware.js';
 
@@ -19,7 +20,8 @@ router.post('/record', saveAttendanceRecord);
 router.post('/bulk', saveBulkAttendance);
 router.post('/replace-date', replaceDateAttendance);
 router.post('/mark-all-present', markAllPresentForDate);
-router.post('/face-mark', markFaceAttendance);
+router.post('/face-verify', verifyAndMarkFaceAttendance);
+router.post('/face-mark', markFaceAttendanceDeprecated);
 router.delete('/', deleteAttendance);
 
 export default router;

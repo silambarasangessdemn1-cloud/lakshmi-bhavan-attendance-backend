@@ -8,6 +8,7 @@ const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const Settings_js_1 = require("../models/Settings.js");
 const Branch_js_1 = require("../models/Branch.js");
 const User_js_1 = require("../models/User.js");
+const Staff_js_1 = require("../models/Staff.js");
 const db_js_1 = require("../config/db.js");
 const settingsController_js_1 = require("../controllers/settingsController.js");
 async function seedInitialData() {
@@ -48,6 +49,27 @@ async function seedInitialData() {
                 db_js_1.fallbackStore.users.push({ ...defaultSuperAdmin, createdAt: new Date(), updatedAt: new Date() });
                 console.log('[Seed] Initialized Master Super Admin into fallback store.');
             }
+            // Controlled migration: flag any legacy 128-D face-api.js records for re-enrollment
+            if (Array.isArray(db_js_1.fallbackStore.staff)) {
+                let migrated = 0;
+                db_js_1.fallbackStore.staff = db_js_1.fallbackStore.staff.map((s) => {
+                    const hasLegacy = (Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0) ||
+                        (Array.isArray(s.faceDescriptor) && s.faceDescriptor.length > 0);
+                    if (hasLegacy && !s.faceModelName) {
+                        migrated++;
+                        return {
+                            ...s,
+                            faceEnrolled: false,
+                            faceEnrollmentStatus: 'pending_reenrollment',
+                            faceTemplateCount: 0,
+                        };
+                    }
+                    return s;
+                });
+                if (migrated > 0) {
+                    console.log(`[Migration] Flagged ${migrated} legacy face-api.js staff record(s) as pending_reenrollment.`);
+                }
+            }
             (0, db_js_1.saveFallbackToDisk)();
             return;
         }
@@ -68,6 +90,28 @@ async function seedInitialData() {
         if (!superAdminExists) {
             await User_js_1.UserModel.create(defaultSuperAdmin);
             console.log('[Seed] Seeded master Super Admin (username: superadmin, pass: admin123).');
+        }
+        // Controlled biometric migration: prevent legacy 128-D face-api.js vectors from ever being used by InsightFace
+        const legacyMig = await Staff_js_1.StaffModel.updateMany({
+            $and: [
+                { $or: [{ faceModelName: { $exists: false } }, { faceModelName: '' }] },
+                {
+                    $or: [
+                        { faceDescriptors: { $exists: true, $not: { $size: 0 } } },
+                        { faceDescriptor: { $exists: true, $not: { $size: 0 } } },
+                        { faceEnrolled: true },
+                    ],
+                },
+            ],
+        }, {
+            $set: {
+                faceEnrolled: false,
+                faceEnrollmentStatus: 'pending_reenrollment',
+                faceTemplateCount: 0,
+            },
+        });
+        if (legacyMig.modifiedCount > 0) {
+            console.log(`[Migration] Flagged ${legacyMig.modifiedCount} legacy face-api.js staff document(s) for InsightFace re-enrollment.`);
         }
     }
     catch (err) {
