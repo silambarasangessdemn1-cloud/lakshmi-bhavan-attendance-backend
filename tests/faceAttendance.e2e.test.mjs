@@ -41,8 +41,8 @@ function startPythonServiceStub(port, apiKey) {
       res.end(
         JSON.stringify(
           modeRef.degraded
-            ? { status: 'degraded', modelLoaded: false, modelName: 'auraface-v1', modelVersion: '1.0', error: 'Weights missing' }
-            : { status: 'ok', modelLoaded: true, modelName: 'auraface-v1', modelVersion: '1.0' }
+            ? { status: 'degraded', modelLoaded: false, modelName: 'buffalo_sc', modelVersion: '1.0', error: 'Weights missing' }
+            : { status: 'ok', modelLoaded: true, modelName: 'buffalo_sc', modelVersion: '1.0' }
         )
       );
       return;
@@ -83,7 +83,7 @@ function startPythonServiceStub(port, apiKey) {
           employeeId: parsed.employeeId,
           embedding: unitVec(seed),
           embeddingDim: 512,
-          modelName: 'auraface-v1',
+          modelName: 'buffalo_sc',
           modelVersion: '1.0',
           quality: { faceCount: 1, faceWidthPx: 180, faceHeightPx: 210, brightness: 125, sharpness: 90, detScore: 0.95, passed: true },
           liveness: { passed: true, score: 0.92, moireArtifactRatio: 0.1, skinColorSpread: 24 },
@@ -108,7 +108,7 @@ function startPythonServiceStub(port, apiKey) {
             similarity: top ? Number(top.sim.toFixed(4)) : 0,
             thresholdUsed: 0.42,
             rejectionReason: 'SIMILARITY_BELOW_THRESHOLD',
-            modelName: 'auraface-v1',
+            modelName: 'buffalo_sc',
             modelVersion: '1.0',
             quality: { faceCount: 1, faceWidthPx: 180, faceHeightPx: 210, brightness: 125, sharpness: 90, detScore: 0.95, passed: true },
             liveness: { passed: true, score: 0.91, moireArtifactRatio: 0.1, skinColorSpread: 22 },
@@ -123,7 +123,7 @@ function startPythonServiceStub(port, apiKey) {
           similarity: Number(top.sim.toFixed(4)),
           thresholdUsed: 0.42,
           rejectionReason: 'NONE',
-          modelName: 'auraface-v1',
+          modelName: 'buffalo_sc',
           modelVersion: '1.0',
           quality: { faceCount: 1, faceWidthPx: 180, faceHeightPx: 210, brightness: 125, sharpness: 90, detScore: 0.95, passed: true },
           liveness: { passed: true, score: 0.91, moireArtifactRatio: 0.1, skinColorSpread: 22 },
@@ -160,7 +160,7 @@ function startNodeBackend(cwd, port, pythonPort, internalKey, extraEnv = {}) {
         FACE_RECOGNITION_API_KEY: internalKey,
         FACE_RECOGNITION_TIMEOUT: '1200',
         BIOMETRIC_ENCRYPTION_KEY: 'test_biometric_encryption_secret_32_bytes_ok',
-        INSIGHTFACE_MODEL_NAME: 'auraface-v1',
+        INSIGHTFACE_MODEL_NAME: 'buffalo_sc',
         INSIGHTFACE_MODEL_VERSION: '1.0',
         ...extraEnv,
       },
@@ -292,7 +292,7 @@ test('E2E InsightFace Migration: Migration Flag, Encrypted Storage, Challenge No
       body: JSON.stringify({ images: [sampleImgA, sampleImgA, sampleImgA] }),
     }).then((r) => r.json());
     assert.equal(enrA.success, true);
-    assert.equal(enrA.data.faceModelName, 'auraface-v1');
+    assert.equal(enrA.data.faceModelName, 'buffalo_sc');
     assert.equal(enrA.data.templateCount, 3);
 
     await fetch(`${base}/staff/E-B1/enroll-face`, {

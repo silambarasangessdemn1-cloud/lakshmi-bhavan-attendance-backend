@@ -90,7 +90,7 @@ export function getRecognitionServiceConfig() {
     process.env.FACE_RECOGNITION_SERVICE_URL || 'https://lakshmibhavan-python-code.onrender.com'
   ).replace(/\/+$/, '');
   const apiKey = (process.env.FACE_RECOGNITION_API_KEY || '').trim();
-  const modelName = (process.env.INSIGHTFACE_MODEL_NAME || 'auraface-v1').trim();
+  const modelName = (process.env.INSIGHTFACE_MODEL_NAME || 'buffalo_sc').trim();
   const modelVersion = (process.env.INSIGHTFACE_MODEL_VERSION || '1.0').trim();
   const thresholdRaw = process.env.RECOGNITION_THRESHOLD;
   const threshold = thresholdRaw ? Number(thresholdRaw) : undefined;
