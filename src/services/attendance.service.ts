@@ -74,7 +74,48 @@ export async function recordFaceAuditLog(entry: {
   }
 }
 
+const staffAttendanceLocks = new Map<string, Promise<unknown>>();
+
+async function withStaffDateLock<T>(lockKey: string, task: () => Promise<T>): Promise<T> {
+  const prev = staffAttendanceLocks.get(lockKey) || Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate);
+  staffAttendanceLocks.set(lockKey, chained);
+
+  await prev.catch(() => {});
+  try {
+    return await task();
+  } finally {
+    release();
+    if (staffAttendanceLocks.get(lockKey) === chained) {
+      staffAttendanceLocks.delete(lockKey);
+    }
+  }
+}
+
 export async function applyVerifiedFaceAttendance(params: {
+  staff: any;
+  user: AuthUserPayload;
+  action?: 'auto' | 'check-in' | 'check-out';
+  overrideStatus?: boolean;
+  similarity: number;
+}): Promise<{
+  httpStatus: number;
+  body: Record<string, any>;
+  actionTaken: string;
+}> {
+  const { staff } = params;
+  const canonicalStaffId = staff.id;
+  const { date } = getCurrentServerDateTime();
+  return withStaffDateLock(`${canonicalStaffId}:${date}`, () =>
+    applyVerifiedFaceAttendanceLocked(params)
+  );
+}
+
+async function applyVerifiedFaceAttendanceLocked(params: {
   staff: any;
   user: AuthUserPayload;
   action?: 'auto' | 'check-in' | 'check-out';
@@ -349,11 +390,29 @@ export async function applyVerifiedFaceAttendance(params: {
     };
   }
 
-  const created = await AttendanceModel.findOneAndUpdate(
+  const upsertRes = await AttendanceModel.findOneAndUpdate(
     { staffId: canonicalStaffId, date },
-    newRecord,
-    { upsert: true, new: true, setDefaultsOnInsert: true }
+    { $setOnInsert: newRecord },
+    { upsert: true, new: true, setDefaultsOnInsert: true, includeResultMetadata: true }
   );
+
+  const created = upsertRes.value!;
+  const insertedNew = Boolean(upsertRes.lastErrorObject?.upserted);
+  if (!insertedNew) {
+    return {
+      httpStatus: 200,
+      actionTaken: 'none',
+      body: {
+        success: true,
+        matched: true,
+        alreadyCompleted: true,
+        actionTaken: 'none',
+        message: `${staff.name} is already checked in today at ${created.inTime || currentTime}.`,
+        data: created,
+        staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
+      },
+    };
+  }
 
   return {
     httpStatus: 200,

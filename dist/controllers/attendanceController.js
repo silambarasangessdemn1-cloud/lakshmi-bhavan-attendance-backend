@@ -220,15 +220,8 @@ const verifyAndMarkFaceAttendance = async (req, res) => {
                 message: nonceCheck.reason || 'Verification session expired. Please scan again.',
             });
         }
-        // 2. Validate captured frame payload
-        if (typeof imageBase64 !== 'string' || imageBase64.trim().length < 64) {
-            return res.status(400).json({
-                success: false,
-                matched: false,
-                rejectionReason: 'INVALID_IMAGE',
-                message: 'A valid captured camera frame is required for verification.',
-            });
-        }
+        // 2. Validate captured frame payload format & size before hitting Python inference
+        const validatedImage = (0, faceRecognition_service_js_1.validateBase64ImagePayload)(imageBase64);
         // 3. Enforce authorized branch isolation
         let filterBranchId = '';
         if (user.role !== 'superadmin' && user.branchId) {
@@ -300,7 +293,7 @@ const verifyAndMarkFaceAttendance = async (req, res) => {
             });
         }
         // 5. Perform recognition exclusively in the private Python InsightFace service
-        const recognition = await (0, faceRecognition_service_js_1.verifyFaceAgainstCandidates)(imageBase64, candidates, Boolean(challengeVerified));
+        const recognition = await (0, faceRecognition_service_js_1.verifyFaceAgainstCandidates)(validatedImage, candidates, Boolean(challengeVerified));
         if (!recognition.matched || !recognition.employeeId) {
             await (0, attendance_service_js_1.recordFaceAuditLog)({
                 staffId: 'unknown',
@@ -381,10 +374,26 @@ const verifyAndMarkFaceAttendance = async (req, res) => {
     }
     catch (error) {
         if (error instanceof faceRecognition_service_js_1.RecognitionServiceError) {
+            const userId = req.user?.id || 'unknown';
+            const { modelName, modelVersion } = (0, faceRecognition_service_js_1.getRecognitionServiceConfig)();
+            await (0, attendance_service_js_1.recordFaceAuditLog)({
+                staffId: 'unknown',
+                branchId: String(req.body?.branchId || 'all'),
+                matched: false,
+                similarity: 0,
+                livenessPassed: false,
+                challengeVerified: Boolean(req.body?.challengeVerified),
+                actionAttempted: String(req.body?.action || 'auto'),
+                actionTaken: 'none',
+                rejectionReason: error.code,
+                modelName,
+                modelVersion,
+                performedByUserId: userId,
+            });
             return res.status(error.statusCode).json({
                 success: false,
                 matched: false,
-                rejectionReason: 'RECOGNITION_SERVICE_ERROR',
+                rejectionReason: error.code,
                 message: error.message,
             });
         }

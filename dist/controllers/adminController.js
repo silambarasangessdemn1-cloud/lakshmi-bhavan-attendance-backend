@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.importAllData = exports.exportAllData = exports.resetAllData = exports.getHealth = void 0;
+exports.importAllData = exports.exportAllData = exports.resetAllData = exports.getFaceServiceStatus = exports.getHealth = void 0;
 const Staff_js_1 = require("../models/Staff.js");
 const Attendance_js_1 = require("../models/Attendance.js");
 const LoanAdvance_js_1 = require("../models/LoanAdvance.js");
@@ -9,6 +9,7 @@ const Settings_js_1 = require("../models/Settings.js");
 const db_js_1 = require("../config/db.js");
 const settingsController_js_1 = require("./settingsController.js");
 const faceRecognition_service_js_1 = require("../services/faceRecognition.service.js");
+const biometricCrypto_js_1 = require("../services/biometricCrypto.js");
 const getHealth = async (_req, res) => {
     const pythonHealth = await (0, faceRecognition_service_js_1.checkPythonRecognitionHealth)();
     res.json({
@@ -24,6 +25,23 @@ const getHealth = async (_req, res) => {
     });
 };
 exports.getHealth = getHealth;
+const getFaceServiceStatus = async (_req, res) => {
+    const pythonHealth = await (0, faceRecognition_service_js_1.checkPythonRecognitionHealth)();
+    const cfg = (0, faceRecognition_service_js_1.getRecognitionServiceConfig)();
+    res.json({
+        success: true,
+        timestamp: new Date().toISOString(),
+        faceRecognitionService: {
+            ...pythonHealth,
+            serviceConfigured: Boolean(cfg.baseUrl),
+            apiKeyConfigured: Boolean(cfg.apiKey),
+            biometricEncryptionEnabled: (0, biometricCrypto_js_1.isBiometricEncryptionEnabled)(),
+            configuredModelName: cfg.modelName,
+            configuredModelVersion: cfg.modelVersion,
+        },
+    });
+};
+exports.getFaceServiceStatus = getFaceServiceStatus;
 const resetAllData = async (_req, res) => {
     try {
         if ((0, db_js_1.isUsingFallback)()) {

@@ -28,11 +28,23 @@ function dot(a, b) {
  * similarity thresholds, unmatched rejections, and downtime (503) handling.
  */
 function startPythonServiceStub(port, apiKey) {
-  const modeRef = { down: false, forcedProbe: unitVec(1) };
+  const modeRef = {
+    down: false,
+    degraded: false,
+    invalidJson: false,
+    delayMs: 0,
+    forcedProbe: unitVec(1),
+  };
   const server = http.createServer((req, res) => {
     if (req.url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', modelLoaded: true, modelName: 'auraface-v1', modelVersion: '1.0' }));
+      res.end(
+        JSON.stringify(
+          modeRef.degraded
+            ? { status: 'degraded', modelLoaded: false, modelName: 'auraface-v1', modelVersion: '1.0', error: 'Weights missing' }
+            : { status: 'ok', modelLoaded: true, modelName: 'auraface-v1', modelVersion: '1.0' }
+        )
+      );
       return;
     }
 
@@ -45,12 +57,18 @@ function startPythonServiceStub(port, apiKey) {
     let body = '';
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
-      if (modeRef.down) {
-        res.writeHead(503, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ detail: 'Service unavailable' }));
-        return;
-      }
-      const parsed = JSON.parse(body || '{}');
+      const respond = () => {
+        if (modeRef.down) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ detail: 'Recognition model is not loaded.' }));
+          return;
+        }
+        if (modeRef.invalidJson) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"unexpected": true}');
+          return;
+        }
+        const parsed = JSON.parse(body || '{}');
 
       if (req.url === '/api/v1/enroll') {
         if (!parsed.imageBase64 || parsed.imageBase64.includes('BAD_IMAGE')) {
@@ -115,6 +133,13 @@ function startPythonServiceStub(port, apiKey) {
 
       res.writeHead(404);
       res.end();
+      };
+
+      if (modeRef.delayMs > 0) {
+        setTimeout(respond, modeRef.delayMs);
+      } else {
+        respond();
+      }
     });
   });
 
@@ -123,7 +148,7 @@ function startPythonServiceStub(port, apiKey) {
   });
 }
 
-function startNodeBackend(cwd, port, pythonPort, internalKey) {
+function startNodeBackend(cwd, port, pythonPort, internalKey, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const proc = spawn('node', [backendDist], {
       cwd,
@@ -133,9 +158,11 @@ function startNodeBackend(cwd, port, pythonPort, internalKey) {
         MONGO_URI: 'mongodb://127.0.0.1:27099/nonexistent_isolated_test',
         FACE_RECOGNITION_SERVICE_URL: `http://127.0.0.1:${pythonPort}`,
         FACE_RECOGNITION_API_KEY: internalKey,
+        FACE_RECOGNITION_TIMEOUT: '1200',
         BIOMETRIC_ENCRYPTION_KEY: 'test_biometric_encryption_secret_32_bytes_ok',
         INSIGHTFACE_MODEL_NAME: 'auraface-v1',
         INSIGHTFACE_MODEL_VERSION: '1.0',
+        ...extraEnv,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -385,7 +412,7 @@ test('E2E InsightFace Migration: Migration Flag, Encrypted Storage, Challenge No
     }).then((r) => r.json());
     assert.equal(crossBranchRes.matched, false);
 
-    // Python service unavailable returns 503 safely without corrupting state
+    // Python service unavailable / model not loaded returns 503 cleanly without corrupting state
     const ch5 = await fetch(`${base}/staff/face-challenge?branchId=${brA.data.id}`, { headers: superHeaders }).then((r) => r.json());
     modeRef.down = true;
     const downRes = await fetch(`${base}/attendance/face-verify`, {
@@ -400,6 +427,122 @@ test('E2E InsightFace Migration: Migration Flag, Encrypted Storage, Challenge No
       }),
     });
     assert.equal(downRes.status, 503);
+    assert.equal((await downRes.json()).rejectionReason, 'RECOGNITION_MODEL_UNAVAILABLE');
+    modeRef.down = false;
+
+    // Invalid image format rejected cleanly with 400 before invoking Python
+    const chBadImg = await fetch(`${base}/staff/face-challenge?branchId=${brA.data.id}`, { headers: superHeaders }).then((r) => r.json());
+    const badImgRes = await fetch(`${base}/attendance/face-verify`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({
+        imageBase64: 'data:text/plain;base64,' + Buffer.from('NOT_AN_IMAGE_AT_ALL_FOR_VERIFICATION').toString('base64'),
+        branchId: brA.data.id,
+        action: 'auto',
+        challengeNonce: chBadImg.data.nonce,
+        challengeVerified: true,
+      }),
+    });
+    assert.equal(badImgRes.status, 400);
+    assert.equal((await badImgRes.json()).rejectionReason, 'INVALID_IMAGE');
+
+    // Invalid JSON structure returned by Python produces 502 INVALID_PYTHON_RESPONSE
+    const chBadPy = await fetch(`${base}/staff/face-challenge?branchId=${brA.data.id}`, { headers: superHeaders }).then((r) => r.json());
+    modeRef.invalidJson = true;
+    const badPyRes = await fetch(`${base}/attendance/face-verify`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({
+        imageBase64: sampleImgA,
+        branchId: brA.data.id,
+        action: 'auto',
+        challengeNonce: chBadPy.data.nonce,
+        challengeVerified: true,
+      }),
+    });
+    assert.equal(badPyRes.status, 502);
+    assert.equal((await badPyRes.json()).rejectionReason, 'INVALID_PYTHON_RESPONSE');
+    modeRef.invalidJson = false;
+
+    // Timeout returns 504 RECOGNITION_SERVICE_TIMEOUT
+    const chTimeout = await fetch(`${base}/staff/face-challenge?branchId=${brA.data.id}`, { headers: superHeaders }).then((r) => r.json());
+    modeRef.delayMs = 1800;
+    const timeoutRes = await fetch(`${base}/attendance/face-verify`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({
+        imageBase64: sampleImgA,
+        branchId: brA.data.id,
+        action: 'auto',
+        challengeNonce: chTimeout.data.nonce,
+        challengeVerified: true,
+      }),
+    });
+    assert.equal(timeoutRes.status, 504);
+    assert.equal((await timeoutRes.json()).rejectionReason, 'RECOGNITION_SERVICE_TIMEOUT');
+    modeRef.delayMs = 0;
+
+    // Health diagnostic endpoint distinguishes running vs modelLoaded=false degraded vs ready
+    const readyStatus = await fetch(`${base}/admin/face-service-status`, { headers: superHeaders }).then((r) => r.json());
+    assert.equal(readyStatus.faceRecognitionService.running, true);
+    assert.equal(readyStatus.faceRecognitionService.ready, true);
+    assert.equal(readyStatus.faceRecognitionService.modelLoaded, true);
+    assert.equal(readyStatus.faceRecognitionService.apiKeyConfigured, true);
+    assert.equal(readyStatus.faceRecognitionService.biometricEncryptionEnabled, true);
+
+    modeRef.degraded = true;
+    const degradedStatus = await fetch(`${base}/admin/face-service-status`, { headers: superHeaders }).then((r) => r.json());
+    assert.equal(degradedStatus.faceRecognitionService.running, true);
+    assert.equal(degradedStatus.faceRecognitionService.ready, false);
+    assert.equal(degradedStatus.faceRecognitionService.modelLoaded, false);
+    assert.equal(degradedStatus.faceRecognitionService.modelUnavailable, true);
+    modeRef.degraded = false;
+
+    // Concurrent attendance check-in protection for E-B1
+    await fetch(`${base}/staff`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({ id: 'E-CONC', name: 'Concurrent Test', branchId: brB.data.id, wage: 600, otRate: 90, status: 'active' }),
+    });
+    await fetch(`${base}/staff/E-CONC/enroll-face`, {
+      method: 'POST',
+      headers: superHeaders,
+      body: JSON.stringify({ images: [sampleImgB] }),
+    });
+    // Wait: both E-CONC and E-B1 are in brB; let's verify clean check-in for E-B1 only after resetting date or using unique probe seed 77 (E-B1)
+    modeRef.forcedProbe = unitVec(77);
+    const [chC1, chC2] = await Promise.all([
+      fetch(`${base}/staff/face-challenge?branchId=${brB.data.id}`, { headers: superHeaders }).then((r) => r.json()),
+      fetch(`${base}/staff/face-challenge?branchId=${brB.data.id}`, { headers: superHeaders }).then((r) => r.json()),
+    ]);
+    const [concR1, concR2] = await Promise.all([
+      fetch(`${base}/attendance/face-verify`, {
+        method: 'POST',
+        headers: superHeaders,
+        body: JSON.stringify({
+          imageBase64: sampleImgB,
+          branchId: brB.data.id,
+          action: 'auto',
+          challengeNonce: chC1.data.nonce,
+          challengeVerified: true,
+        }),
+      }).then((r) => r.json()),
+      fetch(`${base}/attendance/face-verify`, {
+        method: 'POST',
+        headers: superHeaders,
+        body: JSON.stringify({
+          imageBase64: sampleImgB,
+          branchId: brB.data.id,
+          action: 'auto',
+          challengeNonce: chC2.data.nonce,
+          challengeVerified: true,
+        }),
+      }).then((r) => r.json()),
+    ]);
+    const checkInCount = [concR1, concR2].filter((r) => r.actionTaken === 'check-in').length;
+    assert.equal(checkInCount, 1);
+    const blockedCount = [concR1, concR2].filter((r) => r.duplicateBlocked === true).length;
+    assert.equal(blockedCount, 1);
   } finally {
     if (proc) proc.kill();
     pyServer.close();

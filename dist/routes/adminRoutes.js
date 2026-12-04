@@ -2,8 +2,10 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const adminController_js_1 = require("../controllers/adminController.js");
+const authMiddleware_js_1 = require("../middleware/authMiddleware.js");
 const router = (0, express_1.Router)();
 router.get('/health', adminController_js_1.getHealth);
+router.get('/face-service-status', authMiddleware_js_1.authenticateToken, adminController_js_1.getFaceServiceStatus);
 router.post('/reset', adminController_js_1.resetAllData);
 router.get('/export', adminController_js_1.exportAllData);
 router.post('/import', adminController_js_1.importAllData);

@@ -263,21 +263,22 @@ const enrollStaffFace = async (req, res) => {
         if (!user) {
             return res.status(401).json({ success: false, message: 'Authentication required.' });
         }
+        if (user.role !== 'superadmin' && user.role !== 'admin') {
+            return res.status(403).json({ success: false, message: 'Forbidden. Admin access required to enroll faces.' });
+        }
         const { id } = req.params;
         const rawImages = Array.isArray(req.body?.images)
             ? req.body.images
             : typeof req.body?.imageBase64 === 'string'
                 ? [req.body.imageBase64]
                 : [];
-        const images = rawImages
-            .filter((img) => typeof img === 'string' && img.trim().length > 32)
-            .slice(0, 6);
-        if (images.length === 0) {
+        if (rawImages.length === 0) {
             return res.status(400).json({
                 success: false,
                 message: 'At least one captured face image (imageBase64 / images[]) is required for InsightFace enrollment.',
             });
         }
+        const images = rawImages.slice(0, 6).map((img) => (0, faceRecognition_service_js_1.validateBase64ImagePayload)(img));
         // 1. Verify employee exists, is active, and belongs to authorized branch before calling Python service
         let targetStaff = null;
         let fallbackIdx = -1;
@@ -406,7 +407,11 @@ const enrollStaffFace = async (req, res) => {
     }
     catch (error) {
         if (error instanceof faceRecognition_service_js_1.RecognitionServiceError) {
-            return res.status(error.statusCode).json({ success: false, message: error.message });
+            return res.status(error.statusCode).json({
+                success: false,
+                rejectionReason: error.code,
+                message: error.message,
+            });
         }
         res.status(500).json({ success: false, message: error.message });
     }

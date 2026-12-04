@@ -6,7 +6,11 @@ import { PaymentModel } from '../models/Payment.js';
 import { SettingsModel } from '../models/Settings.js';
 import { isUsingFallback, isMongoDBConnected, fallbackStore, saveFallbackToDisk } from '../config/db.js';
 import { defaultSettings } from './settingsController.js';
-import { checkPythonRecognitionHealth } from '../services/faceRecognition.service.js';
+import {
+  checkPythonRecognitionHealth,
+  getRecognitionServiceConfig,
+} from '../services/faceRecognition.service.js';
+import { isBiometricEncryptionEnabled } from '../services/biometricCrypto.js';
 
 export const getHealth = async (_req: Request, res: Response) => {
   const pythonHealth = await checkPythonRecognitionHealth();
@@ -20,6 +24,24 @@ export const getHealth = async (_req: Request, res: Response) => {
       fallbackActive: isUsingFallback(),
     },
     faceRecognitionService: pythonHealth,
+  });
+};
+
+export const getFaceServiceStatus = async (_req: Request, res: Response) => {
+  const pythonHealth = await checkPythonRecognitionHealth();
+  const cfg = getRecognitionServiceConfig();
+
+  res.json({
+    success: true,
+    timestamp: new Date().toISOString(),
+    faceRecognitionService: {
+      ...pythonHealth,
+      serviceConfigured: Boolean(cfg.baseUrl),
+      apiKeyConfigured: Boolean(cfg.apiKey),
+      biometricEncryptionEnabled: isBiometricEncryptionEnabled(),
+      configuredModelName: cfg.modelName,
+      configuredModelVersion: cfg.modelVersion,
+    },
   });
 };
 

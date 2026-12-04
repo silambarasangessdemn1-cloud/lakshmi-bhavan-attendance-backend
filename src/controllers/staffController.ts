@@ -9,6 +9,7 @@ import {
   generateEnrollmentEmbedding,
   getRecognitionServiceConfig,
   RecognitionServiceError,
+  validateBase64ImagePayload,
 } from '../services/faceRecognition.service.js';
 import { issueLivenessChallenge } from '../services/challengeStore.js';
 
@@ -305,6 +306,9 @@ export const enrollStaffFace = async (req: Request, res: Response) => {
     if (!user) {
       return res.status(401).json({ success: false, message: 'Authentication required.' });
     }
+    if (user.role !== 'superadmin' && user.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Forbidden. Admin access required to enroll faces.' });
+    }
 
     const { id } = req.params;
     const rawImages = Array.isArray(req.body?.images)
@@ -313,16 +317,14 @@ export const enrollStaffFace = async (req: Request, res: Response) => {
       ? [req.body.imageBase64]
       : [];
 
-    const images: string[] = rawImages
-      .filter((img: unknown): img is string => typeof img === 'string' && img.trim().length > 32)
-      .slice(0, 6);
-
-    if (images.length === 0) {
+    if (rawImages.length === 0) {
       return res.status(400).json({
         success: false,
         message: 'At least one captured face image (imageBase64 / images[]) is required for InsightFace enrollment.',
       });
     }
+
+    const images: string[] = rawImages.slice(0, 6).map((img: unknown) => validateBase64ImagePayload(img));
 
     // 1. Verify employee exists, is active, and belongs to authorized branch before calling Python service
     let targetStaff: any = null;
@@ -463,7 +465,11 @@ export const enrollStaffFace = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     if (error instanceof RecognitionServiceError) {
-      return res.status(error.statusCode).json({ success: false, message: error.message });
+      return res.status(error.statusCode).json({
+        success: false,
+        rejectionReason: error.code,
+        message: error.message,
+      });
     }
     res.status(500).json({ success: false, message: error.message });
   }
