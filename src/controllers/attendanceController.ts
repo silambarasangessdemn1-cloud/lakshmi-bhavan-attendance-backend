@@ -247,19 +247,24 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
     }
 
     // 1. Verify staff exists and is active
+    const normalizedStaffId = String(staffId).trim();
     let staff: any = null;
     if (isUsingFallback()) {
-      staff = fallbackStore.staff.find((s) => s.id === staffId);
+      staff = fallbackStore.staff.find(
+        (s) => (s.id || '').trim().toLowerCase() === normalizedStaffId.toLowerCase()
+      );
     } else {
-      staff = await StaffModel.findOne({ id: staffId }).collation({ locale: 'en', strength: 2 });
+      staff = await StaffModel.findOne({ id: normalizedStaffId }).collation({ locale: 'en', strength: 2 });
     }
 
     if (!staff) {
-      return res.status(404).json({ success: false, message: `Staff member "${staffId}" not found.` });
+      return res.status(404).json({ success: false, message: `Staff member "${normalizedStaffId}" not found.` });
     }
 
+    const canonicalStaffId = staff.id;
+
     if (staff.status === 'inactive') {
-      return res.status(400).json({ success: false, message: `Staff member "${staff.name}" (${staffId}) is inactive.` });
+      return res.status(400).json({ success: false, message: `Staff member "${staff.name}" (${canonicalStaffId}) is inactive.` });
     }
 
     // 2. Verify branch authorization
@@ -277,9 +282,9 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
     // 4. Fetch existing attendance for this staff and date
     let existing: any = null;
     if (isUsingFallback()) {
-      existing = fallbackStore.attendance.find((a) => a.staffId === staffId && a.date === date);
+      existing = fallbackStore.attendance.find((a) => a.staffId === canonicalStaffId && a.date === date);
     } else {
-      existing = await AttendanceModel.findOne({ staffId, date });
+      existing = await AttendanceModel.findOne({ staffId: canonicalStaffId, date });
     }
 
     // Case A: Record already exists
@@ -343,12 +348,13 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
         };
 
         if (isUsingFallback()) {
-          const idx = fallbackStore.attendance.findIndex((a) => a.staffId === staffId && a.date === date);
+          const idx = fallbackStore.attendance.findIndex((a) => a.staffId === canonicalStaffId && a.date === date);
           fallbackStore.attendance[idx] = updatedPayload;
           saveFallbackToDisk();
           return res.json({
             success: true,
             actionTaken: 'check-out',
+            recordedTime: currentTime,
             message: `Check-Out recorded for ${staff.name} at ${currentTime}.`,
             data: updatedPayload,
             staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -363,6 +369,7 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
         return res.json({
           success: true,
           actionTaken: 'check-out',
+          recordedTime: existing.outTime || currentTime,
           message: `Check-Out recorded for ${staff.name} at ${currentTime}.`,
           data: existing,
           staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -392,12 +399,13 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
       };
 
       if (isUsingFallback()) {
-        const idx = fallbackStore.attendance.findIndex((a) => a.staffId === staffId && a.date === date);
+        const idx = fallbackStore.attendance.findIndex((a) => a.staffId === canonicalStaffId && a.date === date);
         fallbackStore.attendance[idx] = updatedPayload;
         saveFallbackToDisk();
         return res.json({
           success: true,
           actionTaken: 'check-in',
+          recordedTime: currentTime,
           message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
           data: updatedPayload,
           staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -416,6 +424,7 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
       return res.json({
         success: true,
         actionTaken: 'check-in',
+        recordedTime: existing.inTime || currentTime,
         message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
         data: existing,
         staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -429,10 +438,10 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
         message: `No check-in recorded yet for ${staff.name} today. Switch to Smart Auto or In Only to check in first.`,
       });
     }
-    const newRecordId = `att-${staffId}-${date}`;
+    const newRecordId = `att-${canonicalStaffId}-${date}`;
     const newRecord = {
       id: newRecordId,
-      staffId,
+      staffId: canonicalStaffId,
       branchId: staff.branchId || '',
       date,
       status: 'present',
@@ -449,6 +458,7 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
       return res.json({
         success: true,
         actionTaken: 'check-in',
+        recordedTime: currentTime,
         message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
         data: newRecord,
         staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -456,7 +466,7 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
     }
 
     const created = await AttendanceModel.findOneAndUpdate(
-      { staffId, date },
+      { staffId: canonicalStaffId, date },
       newRecord,
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
@@ -464,6 +474,7 @@ export const markFaceAttendance = async (req: Request, res: Response) => {
     res.json({
       success: true,
       actionTaken: 'check-in',
+      recordedTime: created.inTime || currentTime,
       message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
       data: created,
       staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },

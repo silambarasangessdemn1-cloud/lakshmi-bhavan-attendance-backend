@@ -232,18 +232,20 @@ const markFaceAttendance = async (req, res) => {
             return res.status(400).json({ success: false, message: 'staffId is required.' });
         }
         // 1. Verify staff exists and is active
+        const normalizedStaffId = String(staffId).trim();
         let staff = null;
         if ((0, db_js_1.isUsingFallback)()) {
-            staff = db_js_1.fallbackStore.staff.find((s) => s.id === staffId);
+            staff = db_js_1.fallbackStore.staff.find((s) => (s.id || '').trim().toLowerCase() === normalizedStaffId.toLowerCase());
         }
         else {
-            staff = await Staff_js_1.StaffModel.findOne({ id: staffId }).collation({ locale: 'en', strength: 2 });
+            staff = await Staff_js_1.StaffModel.findOne({ id: normalizedStaffId }).collation({ locale: 'en', strength: 2 });
         }
         if (!staff) {
-            return res.status(404).json({ success: false, message: `Staff member "${staffId}" not found.` });
+            return res.status(404).json({ success: false, message: `Staff member "${normalizedStaffId}" not found.` });
         }
+        const canonicalStaffId = staff.id;
         if (staff.status === 'inactive') {
-            return res.status(400).json({ success: false, message: `Staff member "${staff.name}" (${staffId}) is inactive.` });
+            return res.status(400).json({ success: false, message: `Staff member "${staff.name}" (${canonicalStaffId}) is inactive.` });
         }
         // 2. Verify branch authorization
         if (user.role !== 'superadmin' && user.branchId && staff.branchId && staff.branchId !== user.branchId) {
@@ -258,10 +260,10 @@ const markFaceAttendance = async (req, res) => {
         // 4. Fetch existing attendance for this staff and date
         let existing = null;
         if ((0, db_js_1.isUsingFallback)()) {
-            existing = db_js_1.fallbackStore.attendance.find((a) => a.staffId === staffId && a.date === date);
+            existing = db_js_1.fallbackStore.attendance.find((a) => a.staffId === canonicalStaffId && a.date === date);
         }
         else {
-            existing = await Attendance_js_1.AttendanceModel.findOne({ staffId, date });
+            existing = await Attendance_js_1.AttendanceModel.findOne({ staffId: canonicalStaffId, date });
         }
         // Case A: Record already exists
         if (existing) {
@@ -318,12 +320,13 @@ const markFaceAttendance = async (req, res) => {
                     notes: updatedNotes,
                 };
                 if ((0, db_js_1.isUsingFallback)()) {
-                    const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === staffId && a.date === date);
+                    const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === canonicalStaffId && a.date === date);
                     db_js_1.fallbackStore.attendance[idx] = updatedPayload;
                     (0, db_js_1.saveFallbackToDisk)();
                     return res.json({
                         success: true,
                         actionTaken: 'check-out',
+                        recordedTime: currentTime,
                         message: `Check-Out recorded for ${staff.name} at ${currentTime}.`,
                         data: updatedPayload,
                         staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -336,6 +339,7 @@ const markFaceAttendance = async (req, res) => {
                 return res.json({
                     success: true,
                     actionTaken: 'check-out',
+                    recordedTime: existing.outTime || currentTime,
                     message: `Check-Out recorded for ${staff.name} at ${currentTime}.`,
                     data: existing,
                     staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -361,12 +365,13 @@ const markFaceAttendance = async (req, res) => {
                 notes: existing.notes ? `${existing.notes} | ${overrideNote}` : overrideNote,
             };
             if ((0, db_js_1.isUsingFallback)()) {
-                const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === staffId && a.date === date);
+                const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === canonicalStaffId && a.date === date);
                 db_js_1.fallbackStore.attendance[idx] = updatedPayload;
                 (0, db_js_1.saveFallbackToDisk)();
                 return res.json({
                     success: true,
                     actionTaken: 'check-in',
+                    recordedTime: currentTime,
                     message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
                     data: updatedPayload,
                     staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -383,6 +388,7 @@ const markFaceAttendance = async (req, res) => {
             return res.json({
                 success: true,
                 actionTaken: 'check-in',
+                recordedTime: existing.inTime || currentTime,
                 message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
                 data: existing,
                 staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
@@ -395,10 +401,10 @@ const markFaceAttendance = async (req, res) => {
                 message: `No check-in recorded yet for ${staff.name} today. Switch to Smart Auto or In Only to check in first.`,
             });
         }
-        const newRecordId = `att-${staffId}-${date}`;
+        const newRecordId = `att-${canonicalStaffId}-${date}`;
         const newRecord = {
             id: newRecordId,
-            staffId,
+            staffId: canonicalStaffId,
             branchId: staff.branchId || '',
             date,
             status: 'present',
@@ -414,15 +420,17 @@ const markFaceAttendance = async (req, res) => {
             return res.json({
                 success: true,
                 actionTaken: 'check-in',
+                recordedTime: currentTime,
                 message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
                 data: newRecord,
                 staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
             });
         }
-        const created = await Attendance_js_1.AttendanceModel.findOneAndUpdate({ staffId, date }, newRecord, { upsert: true, new: true, setDefaultsOnInsert: true });
+        const created = await Attendance_js_1.AttendanceModel.findOneAndUpdate({ staffId: canonicalStaffId, date }, newRecord, { upsert: true, new: true, setDefaultsOnInsert: true });
         res.json({
             success: true,
             actionTaken: 'check-in',
+            recordedTime: created.inTime || currentTime,
             message: `Check-In recorded for ${staff.name} at ${currentTime}.`,
             data: created,
             staff: { id: staff.id, name: staff.name, designation: staff.designation, photo: staff.photo },
