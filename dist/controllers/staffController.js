@@ -23,15 +23,15 @@ const getStaff = async (req, res) => {
             if (filterBranchId) {
                 list = list.filter((s) => s.branchId === filterBranchId);
             }
-            // Project out faceDescriptor for security and performance
-            const safeList = list.map(({ faceDescriptor, ...rest }) => rest);
+            // Project out biometric descriptors for security and performance
+            const safeList = list.map(({ faceDescriptor, faceDescriptors, ...rest }) => rest);
             return res.json({ success: true, count: safeList.length, data: safeList });
         }
         const query = {};
         if (filterBranchId) {
             query.branchId = filterBranchId;
         }
-        const staff = await Staff_js_1.StaffModel.find(query).select('-faceDescriptor').sort({ createdAt: -1 });
+        const staff = await Staff_js_1.StaffModel.find(query).select('-faceDescriptor -faceDescriptors').sort({ createdAt: -1 });
         res.json({ success: true, count: staff.length, data: staff });
     }
     catch (error) {
@@ -46,10 +46,10 @@ const getStaffById = async (req, res) => {
             const found = db_js_1.fallbackStore.staff.find((s) => s.id === id);
             if (!found)
                 return res.status(404).json({ success: false, message: 'Staff member not found' });
-            const { faceDescriptor, ...safeFound } = found;
+            const { faceDescriptor, faceDescriptors, ...safeFound } = found;
             return res.json({ success: true, data: safeFound });
         }
-        const staff = await Staff_js_1.StaffModel.findOne({ id }).select('-faceDescriptor').collation({ locale: 'en', strength: 2 });
+        const staff = await Staff_js_1.StaffModel.findOne({ id }).select('-faceDescriptor -faceDescriptors').collation({ locale: 'en', strength: 2 });
         if (!staff)
             return res.status(404).json({ success: false, message: 'Staff member not found' });
         res.json({ success: true, data: staff });
@@ -167,6 +167,29 @@ const deleteStaff = async (req, res) => {
     }
 };
 exports.deleteStaff = deleteStaff;
+function isValid128Vector(vec) {
+    if (!Array.isArray(vec) || vec.length !== 128)
+        return false;
+    let sqSum = 0;
+    for (let i = 0; i < 128; i++) {
+        const n = vec[i];
+        if (typeof n !== 'number' || !Number.isFinite(n))
+            return false;
+        sqSum += n * n;
+    }
+    return Math.sqrt(sqSum) > 0.1;
+}
+function extractStaffFaceTemplates(s) {
+    if (Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0) {
+        const valid = s.faceDescriptors.filter(isValid128Vector);
+        if (valid.length > 0)
+            return valid;
+    }
+    if (isValid128Vector(s.faceDescriptor)) {
+        return [s.faceDescriptor];
+    }
+    return [];
+}
 const getStaffFaceDescriptors = async (req, res) => {
     try {
         const user = req.user;
@@ -183,32 +206,57 @@ const getStaffFaceDescriptors = async (req, res) => {
         }
         if ((0, db_js_1.isUsingFallback)()) {
             let list = db_js_1.fallbackStore.staff || [];
-            list = list.filter((s) => s.status !== 'inactive' &&
-                s.faceEnrolled &&
-                Array.isArray(s.faceDescriptor) &&
-                s.faceDescriptor.length === 128);
+            list = list.filter((s) => s.status !== 'inactive' && s.faceEnrolled);
             if (filterBranchId) {
                 list = list.filter((s) => s.branchId === filterBranchId);
             }
-            const data = list.map((s) => ({
-                id: s.id,
-                name: s.name,
-                branchId: s.branchId,
-                photo: s.photo || '',
-                faceDescriptor: s.faceDescriptor,
-            }));
+            const data = list
+                .map((s) => {
+                const templates = extractStaffFaceTemplates(s);
+                if (templates.length === 0)
+                    return null;
+                return {
+                    id: s.id,
+                    name: s.name,
+                    branchId: s.branchId,
+                    photo: s.photo || '',
+                    faceDescriptor: templates[0],
+                    faceDescriptors: templates,
+                };
+            })
+                .filter(Boolean);
             return res.json({ success: true, count: data.length, data });
         }
         const query = {
             status: { $ne: 'inactive' },
             faceEnrolled: true,
-            faceDescriptor: { $exists: true, $not: { $size: 0 } },
+            $or: [
+                { faceDescriptors: { $exists: true, $not: { $size: 0 } } },
+                { faceDescriptor: { $exists: true, $not: { $size: 0 } } },
+            ],
         };
         if (filterBranchId) {
             query.branchId = filterBranchId;
         }
-        const list = await Staff_js_1.StaffModel.find(query).select('id name branchId photo faceDescriptor').lean();
-        res.json({ success: true, count: list.length, data: list });
+        const rawList = await Staff_js_1.StaffModel.find(query)
+            .select('id name branchId photo faceDescriptor faceDescriptors')
+            .lean();
+        const data = rawList
+            .map((s) => {
+            const templates = extractStaffFaceTemplates(s);
+            if (templates.length === 0)
+                return null;
+            return {
+                id: s.id,
+                name: s.name,
+                branchId: s.branchId,
+                photo: s.photo || '',
+                faceDescriptor: templates[0],
+                faceDescriptors: templates,
+            };
+        })
+            .filter(Boolean);
+        res.json({ success: true, count: data.length, data });
     }
     catch (error) {
         res.status(500).json({ success: false, message: error.message });
@@ -222,27 +270,23 @@ const enrollStaffFace = async (req, res) => {
             return res.status(401).json({ success: false, message: 'Authentication required.' });
         }
         const { id } = req.params;
-        const { descriptor } = req.body;
-        if (!Array.isArray(descriptor) || descriptor.length !== 128) {
+        const { descriptor, descriptors } = req.body;
+        // Support both multi-template array ({ descriptors: number[][] }) and legacy single vector ({ descriptor: number[] })
+        let candidateList = [];
+        if (Array.isArray(descriptors) && descriptors.length > 0) {
+            candidateList = descriptors.slice(0, 6);
+        }
+        else if (Array.isArray(descriptor)) {
+            candidateList = [descriptor];
+        }
+        if (candidateList.length === 0 || !candidateList.every(isValid128Vector)) {
             return res.status(400).json({
                 success: false,
-                message: 'Invalid face descriptor. Expected a 128-dimensional floating point vector.',
+                message: 'Invalid face descriptor(s). Expected valid non-zero 128-dimensional vectors.',
             });
         }
-        const isValidNumbers = descriptor.every((n) => typeof n === 'number' && Number.isFinite(n));
-        if (!isValidNumbers) {
-            return res.status(400).json({
-                success: false,
-                message: 'Face descriptor contains invalid non-numeric or non-finite values.',
-            });
-        }
-        const magnitude = Math.sqrt(descriptor.reduce((sum, n) => sum + n * n, 0));
-        if (magnitude <= 0.1) {
-            return res.status(400).json({
-                success: false,
-                message: 'Face descriptor quality check failed (empty vector). Please re-capture clearly.',
-            });
-        }
+        const validDescriptors = candidateList;
+        const primaryDescriptor = validDescriptors[0];
         if ((0, db_js_1.isUsingFallback)()) {
             const idx = db_js_1.fallbackStore.staff.findIndex((s) => s.id === id);
             if (idx === -1) {
@@ -256,14 +300,15 @@ const enrollStaffFace = async (req, res) => {
             }
             db_js_1.fallbackStore.staff[idx] = {
                 ...db_js_1.fallbackStore.staff[idx],
-                faceDescriptor: descriptor,
+                faceDescriptor: primaryDescriptor,
+                faceDescriptors: validDescriptors,
                 faceEnrolled: true,
             };
             (0, db_js_1.saveFallbackToDisk)();
             return res.json({
                 success: true,
-                message: 'Face enrolled successfully.',
-                data: { id, faceEnrolled: true },
+                message: `Face enrolled successfully (${validDescriptors.length} template${validDescriptors.length > 1 ? 's' : ''}).`,
+                data: { id, faceEnrolled: true, templateCount: validDescriptors.length },
             });
         }
         const staff = await Staff_js_1.StaffModel.findOne({ id }).collation({ locale: 'en', strength: 2 });
@@ -276,13 +321,14 @@ const enrollStaffFace = async (req, res) => {
                 message: 'Forbidden. You cannot manage staff outside your branch.',
             });
         }
-        staff.faceDescriptor = descriptor;
+        staff.faceDescriptor = primaryDescriptor;
+        staff.faceDescriptors = validDescriptors;
         staff.faceEnrolled = true;
         await staff.save();
         res.json({
             success: true,
-            message: 'Face enrolled successfully.',
-            data: { id, faceEnrolled: true },
+            message: `Face enrolled successfully (${validDescriptors.length} template${validDescriptors.length > 1 ? 's' : ''}).`,
+            data: { id, faceEnrolled: true, templateCount: validDescriptors.length },
         });
     }
     catch (error) {
@@ -309,6 +355,7 @@ const deleteStaffFace = async (req, res) => {
                 });
             }
             delete db_js_1.fallbackStore.staff[idx].faceDescriptor;
+            delete db_js_1.fallbackStore.staff[idx].faceDescriptors;
             db_js_1.fallbackStore.staff[idx].faceEnrolled = false;
             (0, db_js_1.saveFallbackToDisk)();
             return res.json({
@@ -328,6 +375,7 @@ const deleteStaffFace = async (req, res) => {
             });
         }
         staff.faceDescriptor = undefined;
+        staff.faceDescriptors = undefined;
         staff.faceEnrolled = false;
         await staff.save();
         res.json({
