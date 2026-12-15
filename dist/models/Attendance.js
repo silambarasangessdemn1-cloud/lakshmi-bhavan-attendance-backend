@@ -49,7 +49,7 @@ const AttendanceSchema = new mongoose_1.Schema({
     inTime: { type: String, default: '' },
     outTime: { type: String, default: '' },
     ot: { type: Number, default: 0, min: 0 },
-    verificationMode: { type: String, enum: ['manual', 'face'], default: 'manual' },
+    verificationMode: { type: String, enum: ['manual', 'face', 'biometric'], default: 'manual' },
     notes: { type: String, default: '' },
 }, { timestamps: true });
 AttendanceSchema.index({ staffId: 1, date: 1 }, { unique: true });

@@ -21,3 +21,5 @@ __exportStar(require("./Payment.js"), exports);
 __exportStar(require("./Settings.js"), exports);
 __exportStar(require("./Branch.js"), exports);
 __exportStar(require("./User.js"), exports);
+__exportStar(require("./BiometricDevice.js"), exports);
+__exportStar(require("./BiometricPunch.js"), exports);

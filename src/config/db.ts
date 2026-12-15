@@ -19,6 +19,8 @@ export interface FallbackData {
   users: any[];
   transferRequests?: any[];
   auditLogs?: any[];
+  biometricDevices?: any[];
+  biometricPunches?: any[];
 }
 
 export const fallbackStore: FallbackData = {
@@ -30,6 +32,8 @@ export const fallbackStore: FallbackData = {
   users: [],
   transferRequests: [],
   auditLogs: [],
+  biometricDevices: [],
+  biometricPunches: [],
   settings: {
     companyName: 'Shree Lakshmi Bhavan',
     tagline: 'Staff Salary & Attendance Manager',

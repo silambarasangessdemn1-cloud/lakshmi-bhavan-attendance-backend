@@ -25,6 +25,8 @@ exports.fallbackStore = {
     users: [],
     transferRequests: [],
     auditLogs: [],
+    biometricDevices: [],
+    biometricPunches: [],
     settings: {
         companyName: 'Shree Lakshmi Bhavan',
         tagline: 'Staff Salary & Attendance Manager',

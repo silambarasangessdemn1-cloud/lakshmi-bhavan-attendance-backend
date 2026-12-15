@@ -1,0 +1,651 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.getBiometricPunches = exports.upsertBiometricDevice = exports.getBiometricDevices = exports.importUsbAttlog = exports.syncBiometricPunches = void 0;
+exports.parsePunchDate = parsePunchDate;
+exports.processBiometricBatch = processBiometricBatch;
+const BiometricDevice_js_1 = require("../models/BiometricDevice.js");
+const BiometricPunch_js_1 = require("../models/BiometricPunch.js");
+const Staff_js_1 = require("../models/Staff.js");
+const Attendance_js_1 = require("../models/Attendance.js");
+const db_js_1 = require("../config/db.js");
+const DEFAULT_DEVICE_SN = 'EUF7250100904';
+const MAX_PUNCHES_PER_REQUEST = 10000;
+const MIN_OUT_PUNCH_GAP_MINUTES = Math.max(1, Number(process.env.BIOMETRIC_MIN_OUT_GAP_MINUTES || 15));
+const staffDateLocks = new Map();
+async function withStaffDateLock(lockKey, task) {
+    const prev = staffDateLocks.get(lockKey) || Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => {
+        release = resolve;
+    });
+    const chained = prev.then(() => gate);
+    staffDateLocks.set(lockKey, chained);
+    await prev.catch(() => { });
+    try {
+        return await task();
+    }
+    finally {
+        release();
+        if (staffDateLocks.get(lockKey) === chained) {
+            staffDateLocks.delete(lockKey);
+        }
+    }
+}
+function formatISTDateAndTime(dateObj) {
+    try {
+        const date = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'Asia/Kolkata',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+        }).format(dateObj);
+        const time = new Intl.DateTimeFormat('en-GB', {
+            timeZone: 'Asia/Kolkata',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+        }).format(dateObj);
+        return { date, time };
+    }
+    catch {
+        return {
+            date: dateObj.toISOString().slice(0, 10),
+            time: dateObj.toTimeString().slice(0, 5),
+        };
+    }
+}
+function normalizeVerifyMode(mode) {
+    if (mode === 1 || mode === '1' || mode === 'fingerprint' || mode === 'fp')
+        return 'fingerprint';
+    if (mode === 15 || mode === '15' || mode === 'face')
+        return 'face';
+    if (mode === 4 || mode === '4' || mode === 'card' || mode === 'rfid')
+        return 'card';
+    if (mode === 3 || mode === '3' || mode === 'password' || mode === 'pin')
+        return 'password';
+    if (typeof mode === 'string') {
+        const lower = mode.toLowerCase().trim();
+        if (lower === 'fingerprint' || lower === 'face' || lower === 'card' || lower === 'password') {
+            return lower;
+        }
+    }
+    return 'fingerprint';
+}
+function parsePunchDate(raw) {
+    if (raw instanceof Date) {
+        return Number.isNaN(raw.getTime()) ? null : raw;
+    }
+    if (typeof raw === 'number') {
+        const d = new Date(raw);
+        return Number.isNaN(d.getTime()) ? null : d;
+    }
+    if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed)
+            return null;
+        // Validate YYYY-MM-DD[ T]HH:mm(:ss)? strictly so invalid dates like 2026-02-31 are rejected
+        const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/i);
+        if (match) {
+            const year = Number(match[1]);
+            const month = Number(match[2]);
+            const day = Number(match[3]);
+            const hour = Number(match[4]);
+            const minute = Number(match[5]);
+            const second = Number(match[6] || 0);
+            if (month < 1 ||
+                month > 12 ||
+                day < 1 ||
+                day > 31 ||
+                hour > 23 ||
+                minute > 59 ||
+                second > 59) {
+                return null;
+            }
+            const checkUtc = new Date(Date.UTC(year, month - 1, day));
+            if (checkUtc.getUTCFullYear() !== year ||
+                checkUtc.getUTCMonth() !== month - 1 ||
+                checkUtc.getUTCDate() !== day) {
+                return null;
+            }
+        }
+        const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed);
+        const isoLike = trimmed.includes('T') ? trimmed : trimmed.replace(' ', 'T');
+        const parsed = new Date(hasTz ? isoLike : `${isoLike}+05:30`);
+        return Number.isNaN(parsed.getTime()) ? null : parsed;
+    }
+    return null;
+}
+function isValidDeviceSn(sn) {
+    return /^[A-Za-z0-9_-]{4,40}$/.test(sn);
+}
+async function loadAllStaffForMapping() {
+    if ((0, db_js_1.isUsingFallback)()) {
+        return (db_js_1.fallbackStore.staff || []).filter((s) => s.status !== 'inactive');
+    }
+    return Staff_js_1.StaffModel.find({ status: { $ne: 'inactive' } })
+        .select('id name branchId biometricUserId status')
+        .lean();
+}
+function buildBranchAwareLookup(staffList) {
+    const byBranchAndBio = new Map();
+    const globalByBio = new Map();
+    const byStaffId = new Map();
+    for (const s of staffList) {
+        const bioId = String(s.biometricUserId || '').trim();
+        const branchId = String(s.branchId || '').trim();
+        const staffId = String(s.id || '').trim().toLowerCase();
+        if (bioId) {
+            if (branchId) {
+                byBranchAndBio.set(`${branchId}::${bioId}`, s);
+            }
+            if (!globalByBio.has(bioId)) {
+                globalByBio.set(bioId, s);
+            }
+        }
+        if (staffId && !byStaffId.has(staffId)) {
+            byStaffId.set(staffId, s);
+        }
+    }
+    return (biometricUserId, deviceBranchId) => {
+        const trimmed = biometricUserId.trim();
+        if (!trimmed)
+            return null;
+        if (deviceBranchId) {
+            const branchMatch = byBranchAndBio.get(`${deviceBranchId}::${trimmed}`);
+            if (branchMatch)
+                return branchMatch;
+        }
+        return (globalByBio.get(trimmed) ||
+            byStaffId.get(trimmed.toLowerCase()) ||
+            null);
+    };
+}
+async function getDeviceRecord(deviceSn) {
+    const sn = deviceSn.trim().toUpperCase();
+    if ((0, db_js_1.isUsingFallback)()) {
+        return (db_js_1.fallbackStore.biometricDevices || []).find((d) => d.deviceSn === sn) || null;
+    }
+    return BiometricDevice_js_1.BiometricDeviceModel.findOne({ deviceSn: sn }).lean();
+}
+async function upsertDeviceRecord(params) {
+    const sn = params.deviceSn.trim().toUpperCase();
+    const now = new Date();
+    if ((0, db_js_1.isUsingFallback)()) {
+        if (!Array.isArray(db_js_1.fallbackStore.biometricDevices)) {
+            db_js_1.fallbackStore.biometricDevices = [];
+        }
+        const idx = db_js_1.fallbackStore.biometricDevices.findIndex((d) => d.deviceSn === sn);
+        if (idx === -1) {
+            const created = {
+                deviceSn: sn,
+                name: params.deviceName || 'eSSL X2008',
+                branchId: params.branchId || '',
+                ipAddress: params.ipAddress || '',
+                port: params.port || 4370,
+                status: 'online',
+                lastSyncAt: now.toISOString(),
+                lastSyncCount: params.insertedCount,
+                totalPunchesSynced: params.insertedCount,
+                lastError: params.lastError || '',
+            };
+            db_js_1.fallbackStore.biometricDevices.push(created);
+            (0, db_js_1.saveFallbackToDisk)();
+            return created;
+        }
+        const existing = db_js_1.fallbackStore.biometricDevices[idx];
+        existing.name = params.deviceName || existing.name || 'eSSL X2008';
+        if (params.branchId !== undefined && params.branchId !== '')
+            existing.branchId = params.branchId;
+        if (params.ipAddress)
+            existing.ipAddress = params.ipAddress;
+        if (params.port)
+            existing.port = params.port;
+        existing.status = 'online';
+        existing.lastSyncAt = now.toISOString();
+        existing.lastSyncCount = params.insertedCount;
+        existing.totalPunchesSynced = (existing.totalPunchesSynced || 0) + params.insertedCount;
+        existing.lastError = params.lastError || '';
+        (0, db_js_1.saveFallbackToDisk)();
+        return existing;
+    }
+    const updateFields = {
+        status: 'online',
+        lastSyncAt: now,
+        lastSyncCount: params.insertedCount,
+        lastError: params.lastError || '',
+    };
+    if (params.deviceName)
+        updateFields.name = params.deviceName;
+    if (params.ipAddress)
+        updateFields.ipAddress = params.ipAddress;
+    if (params.port)
+        updateFields.port = params.port;
+    if (params.branchId)
+        updateFields.branchId = params.branchId;
+    return BiometricDevice_js_1.BiometricDeviceModel.findOneAndUpdate({ deviceSn: sn }, {
+        $set: updateFields,
+        $setOnInsert: { deviceSn: sn, ...(params.deviceName ? {} : { name: 'eSSL X2008' }) },
+        $inc: { totalPunchesSynced: params.insertedCount },
+    }, { upsert: true, new: true }).lean();
+}
+function computeInOutFromPunches(sortedPunches) {
+    if (sortedPunches.length === 0)
+        return { inTime: '', outTime: '' };
+    const first = sortedPunches[0];
+    const last = sortedPunches[sortedPunches.length - 1];
+    const firstMs = new Date(first.punchTime).getTime();
+    const lastMs = new Date(last.punchTime).getTime();
+    const diffMinutes = (lastMs - firstMs) / 60000;
+    const outTime = sortedPunches.length > 1 && diffMinutes >= MIN_OUT_PUNCH_GAP_MINUTES && last.time !== first.time
+        ? last.time
+        : '';
+    return { inTime: first.time, outTime };
+}
+async function recomputeAttendanceForStaffDate(staff, date, fallbackBranchId) {
+    const staffId = String(staff.id);
+    return withStaffDateLock(`${staffId}::${date}`, async () => {
+        const branchId = String(staff.branchId || fallbackBranchId || '');
+        if ((0, db_js_1.isUsingFallback)()) {
+            const punches = (db_js_1.fallbackStore.biometricPunches || [])
+                .filter((p) => p.staffId === staffId && p.date === date)
+                .sort((a, b) => new Date(a.punchTime).getTime() - new Date(b.punchTime).getTime());
+            if (punches.length === 0)
+                return false;
+            const { inTime, outTime } = computeInOutFromPunches(punches);
+            const idx = db_js_1.fallbackStore.attendance.findIndex((a) => a.staffId === staffId && a.date === date);
+            if (idx !== -1) {
+                const existing = db_js_1.fallbackStore.attendance[idx];
+                if (existing.verificationMode === 'manual' && existing.inTime) {
+                    return false;
+                }
+                db_js_1.fallbackStore.attendance[idx] = {
+                    ...existing,
+                    status: 'present',
+                    inTime,
+                    outTime: outTime || existing.outTime || '',
+                    branchId: existing.branchId || branchId,
+                    verificationMode: 'biometric',
+                    updatedAt: new Date().toISOString(),
+                };
+            }
+            else {
+                db_js_1.fallbackStore.attendance.push({
+                    id: `${staffId}-${date}`,
+                    staffId,
+                    branchId,
+                    date,
+                    status: 'present',
+                    inTime,
+                    outTime,
+                    ot: 0,
+                    verificationMode: 'biometric',
+                    notes: 'Synced from biometric fingerprint machine',
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                });
+            }
+            return true;
+        }
+        const punches = await BiometricPunch_js_1.BiometricPunchModel.find({ staffId, date })
+            .sort({ punchTime: 1 })
+            .lean();
+        if (punches.length === 0)
+            return false;
+        const { inTime, outTime } = computeInOutFromPunches(punches);
+        const existing = await Attendance_js_1.AttendanceModel.findOne({ staffId, date });
+        if (existing && existing.verificationMode === 'manual' && existing.inTime) {
+            return false;
+        }
+        await Attendance_js_1.AttendanceModel.findOneAndUpdate({ staffId, date }, {
+            $set: {
+                status: 'present',
+                inTime,
+                ...(outTime ? { outTime } : {}),
+                branchId: existing?.branchId || branchId,
+                verificationMode: 'biometric',
+                notes: existing?.notes || 'Synced from biometric fingerprint machine',
+            },
+            $setOnInsert: {
+                id: `${staffId}-${date}`,
+                staffId,
+                date,
+                ot: 0,
+            },
+        }, { upsert: true, new: true });
+        return true;
+    });
+}
+async function processBiometricBatch(params) {
+    const deviceSn = (params.deviceSn || DEFAULT_DEVICE_SN).trim().toUpperCase();
+    if (!isValidDeviceSn(deviceSn)) {
+        throw new Error('Invalid device serial number format');
+    }
+    if (params.punches.length > MAX_PUNCHES_PER_REQUEST) {
+        throw new Error(`Batch exceeds maximum ${MAX_PUNCHES_PER_REQUEST} punches per request`);
+    }
+    const existingDevice = await getDeviceRecord(deviceSn);
+    const effectiveBranchId = (params.branchId || existingDevice?.branchId || '').trim();
+    const staffList = await loadAllStaffForMapping();
+    const findStaff = buildBranchAwareLookup(staffList);
+    let inserted = 0;
+    let duplicates = 0;
+    let invalid = 0;
+    const unmatchedSet = new Set();
+    const affectedPairs = new Map();
+    for (const rawPunch of params.punches) {
+        const biometricUserId = String(rawPunch?.biometricUserId ?? '').trim();
+        const punchDateObj = parsePunchDate(rawPunch?.punchTime);
+        if (!biometricUserId || biometricUserId.length > 40 || !punchDateObj) {
+            invalid++;
+            continue;
+        }
+        const { date, time } = formatISTDateAndTime(punchDateObj);
+        const staff = findStaff(biometricUserId, effectiveBranchId);
+        const staffId = staff ? String(staff.id) : '';
+        if (!staff) {
+            unmatchedSet.add(biometricUserId);
+        }
+        const verifyMode = normalizeVerifyMode(rawPunch.verifyMode);
+        if ((0, db_js_1.isUsingFallback)()) {
+            if (!Array.isArray(db_js_1.fallbackStore.biometricPunches)) {
+                db_js_1.fallbackStore.biometricPunches = [];
+            }
+            const ts = punchDateObj.getTime();
+            const exists = db_js_1.fallbackStore.biometricPunches.some((p) => p.deviceSn === deviceSn &&
+                p.biometricUserId === biometricUserId &&
+                new Date(p.punchTime).getTime() === ts);
+            if (exists) {
+                duplicates++;
+                continue;
+            }
+            db_js_1.fallbackStore.biometricPunches.push({
+                id: `bp-${ts}-${biometricUserId}-${Math.random().toString(36).slice(2, 6)}`,
+                deviceSn,
+                biometricUserId,
+                staffId,
+                branchId: staff?.branchId || effectiveBranchId || '',
+                punchTime: punchDateObj.toISOString(),
+                date,
+                time,
+                verifyMode,
+                rawState: Number(rawPunch.state || 0),
+                createdAt: new Date().toISOString(),
+            });
+            inserted++;
+            if (staff) {
+                affectedPairs.set(`${staff.id}::${date}`, { staff, date });
+            }
+            continue;
+        }
+        try {
+            await BiometricPunch_js_1.BiometricPunchModel.create({
+                id: `bp-${punchDateObj.getTime()}-${biometricUserId}-${Math.random().toString(36).slice(2, 7)}`,
+                deviceSn,
+                biometricUserId,
+                staffId,
+                branchId: staff?.branchId || effectiveBranchId || '',
+                punchTime: punchDateObj,
+                date,
+                time,
+                verifyMode,
+                rawState: Number(rawPunch.state || 0),
+            });
+            inserted++;
+            if (staff) {
+                affectedPairs.set(`${staff.id}::${date}`, { staff, date });
+            }
+        }
+        catch (err) {
+            if (err?.code === 11000) {
+                duplicates++;
+            }
+            else {
+                throw err;
+            }
+        }
+    }
+    const device = await upsertDeviceRecord({
+        deviceSn,
+        deviceName: params.deviceName,
+        ipAddress: params.ipAddress,
+        port: params.port,
+        branchId: effectiveBranchId || undefined,
+        insertedCount: inserted,
+    });
+    let updatedAttendance = 0;
+    for (const { staff, date } of affectedPairs.values()) {
+        const updated = await recomputeAttendanceForStaffDate(staff, date, device?.branchId || effectiveBranchId || '');
+        if (updated)
+            updatedAttendance++;
+    }
+    if ((0, db_js_1.isUsingFallback)()) {
+        (0, db_js_1.saveFallbackToDisk)();
+    }
+    return {
+        deviceSn,
+        received: params.punches.length,
+        inserted,
+        duplicates,
+        invalid,
+        updatedAttendance,
+        unmatchedUsers: Array.from(unmatchedSet),
+        lastSyncAt: device?.lastSyncAt,
+    };
+}
+const syncBiometricPunches = async (req, res) => {
+    try {
+        const { deviceSn, deviceName, ipAddress, port, branchId, punches } = req.body || {};
+        if (!Array.isArray(punches)) {
+            return res.status(400).json({
+                success: false,
+                message: 'punches array is required',
+            });
+        }
+        const sn = (deviceSn || DEFAULT_DEVICE_SN).trim().toUpperCase();
+        if (!isValidDeviceSn(sn)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid deviceSn format',
+            });
+        }
+        if (punches.length > MAX_PUNCHES_PER_REQUEST) {
+            return res.status(413).json({
+                success: false,
+                message: `Too many punches in one request (max ${MAX_PUNCHES_PER_REQUEST})`,
+            });
+        }
+        const result = await processBiometricBatch({
+            deviceSn: sn,
+            deviceName,
+            ipAddress,
+            port: port ? Number(port) : undefined,
+            branchId,
+            punches,
+        });
+        return res.json({ success: true, data: result });
+    }
+    catch (error) {
+        console.error('[BiometricSync] Error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+exports.syncBiometricPunches = syncBiometricPunches;
+const importUsbAttlog = async (req, res) => {
+    try {
+        const { deviceSn, branchId, rawText } = req.body || {};
+        if (!rawText || typeof rawText !== 'string') {
+            return res.status(400).json({
+                success: false,
+                message: 'rawText containing ZKTeco/eSSL attlog lines is required',
+            });
+        }
+        if (rawText.length > 5 * 1024 * 1024) {
+            return res.status(413).json({
+                success: false,
+                message: 'Uploaded attendance file exceeds 5MB limit',
+            });
+        }
+        const sn = (deviceSn || DEFAULT_DEVICE_SN).trim().toUpperCase();
+        if (!isValidDeviceSn(sn)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid deviceSn format',
+            });
+        }
+        const effectiveBranchId = req.user && req.user.role !== 'superadmin' && req.user.branchId
+            ? req.user.branchId
+            : branchId;
+        const lines = rawText
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+        if (lines.length > MAX_PUNCHES_PER_REQUEST) {
+            return res.status(413).json({
+                success: false,
+                message: `File exceeds maximum ${MAX_PUNCHES_PER_REQUEST} rows per import`,
+            });
+        }
+        const punches = [];
+        for (const line of lines) {
+            const parts = line.split(/\t+|\s{2,}/);
+            if (parts.length < 2)
+                continue;
+            const biometricUserId = parts[0].trim();
+            const punchTime = parts[1].trim();
+            const state = parts[2] ? Number(parts[2]) : 0;
+            const verifyMode = parts[3] ? parts[3].trim() : 'fingerprint';
+            if (biometricUserId && punchTime) {
+                punches.push({ biometricUserId, punchTime, state, verifyMode });
+            }
+        }
+        if (punches.length === 0) {
+            return res.status(400).json({
+                success: false,
+                message: 'No valid punch rows found in uploaded file',
+            });
+        }
+        const result = await processBiometricBatch({
+            deviceSn: sn,
+            branchId: effectiveBranchId,
+            punches,
+        });
+        return res.json({ success: true, data: result });
+    }
+    catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+exports.importUsbAttlog = importUsbAttlog;
+const getBiometricDevices = async (req, res) => {
+    try {
+        const branchFilter = req.user && req.user.role !== 'superadmin' && req.user.branchId ? req.user.branchId : '';
+        if ((0, db_js_1.isUsingFallback)()) {
+            let list = db_js_1.fallbackStore.biometricDevices || [];
+            if (branchFilter) {
+                list = list.filter((d) => !d.branchId || d.branchId === branchFilter);
+            }
+            return res.json({ success: true, count: list.length, data: list });
+        }
+        const query = branchFilter
+            ? { $or: [{ branchId: branchFilter }, { branchId: '' }, { branchId: null }] }
+            : {};
+        const devices = await BiometricDevice_js_1.BiometricDeviceModel.find(query).sort({ updatedAt: -1 }).lean();
+        return res.json({ success: true, count: devices.length, data: devices });
+    }
+    catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+exports.getBiometricDevices = getBiometricDevices;
+const upsertBiometricDevice = async (req, res) => {
+    try {
+        const { deviceSn, name, branchId, ipAddress, port } = req.body || {};
+        if (!deviceSn || !String(deviceSn).trim()) {
+            return res.status(400).json({ success: false, message: 'deviceSn is required' });
+        }
+        const sn = String(deviceSn).trim().toUpperCase();
+        if (!isValidDeviceSn(sn)) {
+            return res.status(400).json({ success: false, message: 'Invalid deviceSn format' });
+        }
+        const effectiveBranchId = req.user && req.user.role !== 'superadmin' && req.user.branchId
+            ? req.user.branchId
+            : branchId || '';
+        if ((0, db_js_1.isUsingFallback)()) {
+            if (!Array.isArray(db_js_1.fallbackStore.biometricDevices)) {
+                db_js_1.fallbackStore.biometricDevices = [];
+            }
+            const idx = db_js_1.fallbackStore.biometricDevices.findIndex((d) => d.deviceSn === sn);
+            const record = {
+                ...(idx !== -1
+                    ? db_js_1.fallbackStore.biometricDevices[idx]
+                    : { status: 'unknown', lastSyncCount: 0, totalPunchesSynced: 0 }),
+                deviceSn: sn,
+                name: name || 'eSSL X2008',
+                branchId: effectiveBranchId,
+                ipAddress: ipAddress || '',
+                port: Number(port || 4370),
+            };
+            if (idx !== -1)
+                db_js_1.fallbackStore.biometricDevices[idx] = record;
+            else
+                db_js_1.fallbackStore.biometricDevices.push(record);
+            (0, db_js_1.saveFallbackToDisk)();
+            return res.json({ success: true, data: record });
+        }
+        const device = await BiometricDevice_js_1.BiometricDeviceModel.findOneAndUpdate({ deviceSn: sn }, {
+            $set: {
+                name: name || 'eSSL X2008',
+                branchId: effectiveBranchId,
+                ipAddress: ipAddress || '',
+                port: Number(port || 4370),
+            },
+            $setOnInsert: { deviceSn: sn, status: 'unknown' },
+        }, { upsert: true, new: true }).lean();
+        return res.json({ success: true, data: device });
+    }
+    catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+exports.upsertBiometricDevice = upsertBiometricDevice;
+const getBiometricPunches = async (req, res) => {
+    try {
+        const { date, deviceSn, staffId, unmatchedOnly } = req.query;
+        const branchFilter = req.user && req.user.role !== 'superadmin' && req.user.branchId ? req.user.branchId : '';
+        if ((0, db_js_1.isUsingFallback)()) {
+            let list = [...(db_js_1.fallbackStore.biometricPunches || [])];
+            if (branchFilter)
+                list = list.filter((p) => !p.branchId || p.branchId === branchFilter);
+            if (date)
+                list = list.filter((p) => p.date === date);
+            if (deviceSn)
+                list = list.filter((p) => p.deviceSn === deviceSn.toUpperCase());
+            if (staffId)
+                list = list.filter((p) => p.staffId === staffId);
+            if (unmatchedOnly === 'true')
+                list = list.filter((p) => !p.staffId);
+            list.sort((a, b) => new Date(b.punchTime).getTime() - new Date(a.punchTime).getTime());
+            return res.json({ success: true, count: list.length, data: list.slice(0, 200) });
+        }
+        const query = {};
+        if (branchFilter)
+            query.branchId = branchFilter;
+        if (date)
+            query.date = date;
+        if (deviceSn)
+            query.deviceSn = deviceSn.toUpperCase();
+        if (staffId)
+            query.staffId = staffId;
+        if (unmatchedOnly === 'true')
+            query.staffId = '';
+        const punches = await BiometricPunch_js_1.BiometricPunchModel.find(query)
+            .sort({ punchTime: -1 })
+            .limit(200)
+            .lean();
+        return res.json({ success: true, count: punches.length, data: punches });
+    }
+    catch (error) {
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+exports.getBiometricPunches = getBiometricPunches;

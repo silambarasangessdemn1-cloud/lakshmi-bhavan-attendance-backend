@@ -70,6 +70,7 @@ const StaffSchema = new mongoose_1.Schema({
     aadhaarCard: { type: String, default: '' },
     notes: { type: String, default: '', trim: true },
     joiningDate: { type: String, default: '' },
+    biometricUserId: { type: String, default: '', trim: true, index: true },
     status: { type: String, enum: ['active', 'inactive'], default: 'active' },
 }, { timestamps: true });
 // Global unique case-insensitive index on staff id across all branches

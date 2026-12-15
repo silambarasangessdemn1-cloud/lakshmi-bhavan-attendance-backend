@@ -16,7 +16,7 @@ app.use(
   cors({
     origin: '*', // Allow local frontend and any development port
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-biometric-key'],
   })
 );
 

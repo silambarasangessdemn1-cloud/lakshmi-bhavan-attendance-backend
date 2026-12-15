@@ -17,7 +17,7 @@ const PORT = process.env.PORT || 5000;
 app.use((0, cors_1.default)({
     origin: '*', // Allow local frontend and any development port
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-biometric-key'],
 }));
 app.use(express_1.default.json({ limit: '10mb' }));
 app.use(express_1.default.urlencoded({ extended: true, limit: '10mb' }));

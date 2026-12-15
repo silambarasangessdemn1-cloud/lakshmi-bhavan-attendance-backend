@@ -35,6 +35,7 @@ export interface IStaff extends Document {
   branchId?: string;
   notes?: string;
   joiningDate?: string;
+  biometricUserId?: string;
   status: 'active' | 'inactive';
   createdAt: Date;
   updatedAt: Date;
@@ -76,6 +77,7 @@ const StaffSchema = new Schema<IStaff>(
     aadhaarCard: { type: String, default: '' },
     notes: { type: String, default: '', trim: true },
     joiningDate: { type: String, default: '' },
+    biometricUserId: { type: String, default: '', trim: true, index: true },
     status: { type: String, enum: ['active', 'inactive'], default: 'active' },
   },
   { timestamps: true }

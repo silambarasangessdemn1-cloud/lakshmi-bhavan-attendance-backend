@@ -10,6 +10,7 @@ import settingsRoutes from './settingsRoutes.js';
 import adminRoutes from './adminRoutes.js';
 import uploadRoutes from './uploadRoutes.js';
 import transferRoutes from './transferRoutes.js';
+import biometricRoutes from './biometricRoutes.js';
 
 const router = Router();
 
@@ -27,5 +28,6 @@ router.use('/payments', paymentRoutes);
 router.use('/settings', settingsRoutes);
 router.use('/admin', adminRoutes);
 router.use('/upload', uploadRoutes);
+router.use('/biometric', biometricRoutes);
 
 export default router;
