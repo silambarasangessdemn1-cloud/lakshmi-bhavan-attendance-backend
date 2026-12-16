@@ -4,7 +4,7 @@ const express_1 = require("express");
 const loanAdvanceController_js_1 = require("../controllers/loanAdvanceController.js");
 const authMiddleware_js_1 = require("../middleware/authMiddleware.js");
 const router = (0, express_1.Router)();
-router.use(authMiddleware_js_1.optionalAuth);
+router.use(authMiddleware_js_1.authenticateToken);
 router.get('/', loanAdvanceController_js_1.getLoanAdvanceEntries);
 router.post('/', loanAdvanceController_js_1.createLoanAdvanceEntry);
 router.delete('/:id', loanAdvanceController_js_1.deleteLoanAdvanceEntry);

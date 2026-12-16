@@ -4,11 +4,12 @@ import {
   updateSettings,
   resetSettings,
 } from '../controllers/settingsController.js';
+import { authenticateToken, requireSuperAdmin } from '../middleware/authMiddleware.js';
 
 const router = Router();
 
-router.get('/', getSettings);
-router.put('/', updateSettings);
-router.post('/reset', resetSettings);
+router.get('/', authenticateToken, getSettings);
+router.put('/', authenticateToken, requireSuperAdmin, updateSettings);
+router.post('/reset', authenticateToken, requireSuperAdmin, resetSettings);
 
 export default router;

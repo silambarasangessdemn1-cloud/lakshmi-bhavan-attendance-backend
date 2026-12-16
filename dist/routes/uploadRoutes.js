@@ -13,9 +13,17 @@ const upload = (0, multer_1.default)({
     limits: {
         fileSize: 10 * 1024 * 1024, // 10MB limit
     },
+    fileFilter: (_req, file, cb) => {
+        if (!uploadController_js_1.ALLOWED_UPLOAD_MIME_TYPES.has(file.mimetype.toLowerCase())) {
+            const err = new Error('Unsupported file type. Only JPEG, PNG, WEBP, and PDF files are allowed.');
+            err.status = 400;
+            return cb(err);
+        }
+        return cb(null, true);
+    },
 });
 const router = (0, express_1.Router)();
-router.use(authMiddleware_js_1.optionalAuth);
+router.use(authMiddleware_js_1.authenticateToken);
 // Accepts multipart/form-data with 'file' field OR application/json with 'image' (base64)
 router.post('/', upload.single('file'), uploadController_js_1.uploadImage);
 exports.default = router;

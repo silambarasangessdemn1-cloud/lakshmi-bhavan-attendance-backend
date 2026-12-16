@@ -6,11 +6,11 @@ import {
   updateStaff,
   deleteStaff,
 } from '../controllers/staffController.js';
-import { optionalAuth } from '../middleware/authMiddleware.js';
+import { authenticateToken } from '../middleware/authMiddleware.js';
 
 const router = Router();
 
-router.use(optionalAuth);
+router.use(authenticateToken);
 
 router.get('/', getStaff);
 router.get('/:id', getStaffById);

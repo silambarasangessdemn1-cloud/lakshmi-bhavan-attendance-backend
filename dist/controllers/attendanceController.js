@@ -4,11 +4,30 @@ exports.deleteAttendance = exports.markAllPresentForDate = exports.replaceDateAt
 const Attendance_js_1 = require("../models/Attendance.js");
 const Staff_js_1 = require("../models/Staff.js");
 const db_js_1 = require("../config/db.js");
+const branchAccess_js_1 = require("../utils/branchAccess.js");
 const getAttendance = async (req, res) => {
     try {
         const { date, month, staffId } = req.query;
+        const restrictedBranchId = (0, branchAccess_js_1.getRestrictedBranchId)(req.user);
+        if (restrictedBranchId === '__NO_BRANCH__') {
+            return res.status(403).json({ success: false, message: 'Forbidden. No branch assigned to your account.' });
+        }
+        let allowedStaffIds = null;
+        if (restrictedBranchId) {
+            allowedStaffIds = await (0, branchAccess_js_1.getStaffIdsForBranch)(restrictedBranchId);
+            if (staffId && !allowedStaffIds.includes(staffId)) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Forbidden. You do not have access to attendance from another branch.',
+                });
+            }
+        }
         if ((0, db_js_1.isUsingFallback)()) {
             let filtered = [...db_js_1.fallbackStore.attendance];
+            if (allowedStaffIds) {
+                const allowedSet = new Set(allowedStaffIds);
+                filtered = filtered.filter((a) => allowedSet.has(a.staffId));
+            }
             if (date)
                 filtered = filtered.filter((a) => a.date === date);
             if (month)
@@ -22,8 +41,12 @@ const getAttendance = async (req, res) => {
             query.date = date;
         if (month)
             query.date = { $regex: `^${month}` };
-        if (staffId)
+        if (staffId) {
             query.staffId = staffId;
+        }
+        else if (allowedStaffIds) {
+            query.staffId = { $in: allowedStaffIds };
+        }
         const records = await Attendance_js_1.AttendanceModel.find(query).sort({ date: 1 });
         res.json({ success: true, count: records.length, data: records });
     }
@@ -38,6 +61,10 @@ const saveAttendanceRecord = async (req, res) => {
         const { staffId, date, status, inTime, outTime, ot, notes } = body;
         if (!staffId || !date || !status) {
             return res.status(400).json({ success: false, message: 'staffId, date, and status are required.' });
+        }
+        const access = await (0, branchAccess_js_1.verifyStaffBranchAccess)(staffId, req.user);
+        if (!access.allowed) {
+            return res.status(access.status || 403).json({ success: false, message: access.message });
         }
         const id = body.id || `att-${staffId}-${date}`;
         const payload = {
@@ -76,6 +103,20 @@ const saveBulkAttendance = async (req, res) => {
         if (!Array.isArray(records) || records.length === 0) {
             return res.status(400).json({ success: false, message: 'Array of records is required.' });
         }
+        const restrictedBranchId = (0, branchAccess_js_1.getRestrictedBranchId)(req.user);
+        if (restrictedBranchId === '__NO_BRANCH__') {
+            return res.status(403).json({ success: false, message: 'Forbidden. No branch assigned to your account.' });
+        }
+        if (restrictedBranchId) {
+            const allowedSet = new Set(await (0, branchAccess_js_1.getStaffIdsForBranch)(restrictedBranchId));
+            const unauthorized = records.some((r) => !allowedSet.has(r.staffId));
+            if (unauthorized) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Forbidden. Cannot modify attendance for staff from another branch.',
+                });
+            }
+        }
         if ((0, db_js_1.isUsingFallback)()) {
             const map = new Map();
             db_js_1.fallbackStore.attendance.forEach((r) => map.set(`${r.staffId}_${r.date}`, r));
@@ -108,8 +149,29 @@ const replaceDateAttendance = async (req, res) => {
         if (!date)
             return res.status(400).json({ success: false, message: 'Date is required.' });
         const safeRecords = Array.isArray(records) ? records : [];
+        const restrictedBranchId = (0, branchAccess_js_1.getRestrictedBranchId)(req.user);
+        if (restrictedBranchId === '__NO_BRANCH__') {
+            return res.status(403).json({ success: false, message: 'Forbidden. No branch assigned to your account.' });
+        }
+        let allowedIds = null;
+        if (restrictedBranchId) {
+            allowedIds = await (0, branchAccess_js_1.getStaffIdsForBranch)(restrictedBranchId);
+            const allowedSet = new Set(allowedIds);
+            if (safeRecords.some((r) => !allowedSet.has(r.staffId))) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Forbidden. Cannot replace attendance for staff from another branch.',
+                });
+            }
+        }
         if ((0, db_js_1.isUsingFallback)()) {
-            db_js_1.fallbackStore.attendance = db_js_1.fallbackStore.attendance.filter((a) => a.date !== date);
+            if (allowedIds) {
+                const allowedSet = new Set(allowedIds);
+                db_js_1.fallbackStore.attendance = db_js_1.fallbackStore.attendance.filter((a) => !(a.date === date && allowedSet.has(a.staffId)));
+            }
+            else {
+                db_js_1.fallbackStore.attendance = db_js_1.fallbackStore.attendance.filter((a) => a.date !== date);
+            }
             safeRecords.forEach((r) => {
                 db_js_1.fallbackStore.attendance.push({
                     ...r,
@@ -120,7 +182,12 @@ const replaceDateAttendance = async (req, res) => {
             (0, db_js_1.saveFallbackToDisk)();
             return res.json({ success: true, message: `Replaced attendance for ${date}.`, count: safeRecords.length });
         }
-        await Attendance_js_1.AttendanceModel.deleteMany({ date });
+        if (allowedIds) {
+            await Attendance_js_1.AttendanceModel.deleteMany({ date, staffId: { $in: allowedIds } });
+        }
+        else {
+            await Attendance_js_1.AttendanceModel.deleteMany({ date });
+        }
         if (safeRecords.length > 0) {
             const formatted = safeRecords.map((r) => ({
                 ...r,
@@ -141,12 +208,19 @@ const markAllPresentForDate = async (req, res) => {
         const { date } = req.body;
         if (!date)
             return res.status(400).json({ success: false, message: 'Date is required.' });
+        const restrictedBranchId = (0, branchAccess_js_1.getRestrictedBranchId)(req.user);
+        if (restrictedBranchId === '__NO_BRANCH__') {
+            return res.status(403).json({ success: false, message: 'Forbidden. No branch assigned to your account.' });
+        }
         let activeStaff = [];
         if ((0, db_js_1.isUsingFallback)()) {
-            activeStaff = db_js_1.fallbackStore.staff.filter((s) => s.status !== 'inactive');
+            activeStaff = db_js_1.fallbackStore.staff.filter((s) => s.status !== 'inactive' && (!restrictedBranchId || s.branchId === restrictedBranchId));
         }
         else {
-            activeStaff = await Staff_js_1.StaffModel.find({ status: { $ne: 'inactive' } });
+            const staffQuery = { status: { $ne: 'inactive' } };
+            if (restrictedBranchId)
+                staffQuery.branchId = restrictedBranchId;
+            activeStaff = await Staff_js_1.StaffModel.find(staffQuery);
         }
         const records = activeStaff.map((s) => ({
             id: `att-${s.id}-${date}`,
@@ -158,14 +232,21 @@ const markAllPresentForDate = async (req, res) => {
             ot: 0,
             notes: 'Marked present (All-in)',
         }));
+        const targetStaffIds = activeStaff.map((s) => s.id);
         if ((0, db_js_1.isUsingFallback)()) {
-            db_js_1.fallbackStore.attendance = db_js_1.fallbackStore.attendance.filter((a) => a.date !== date);
+            const targetSet = new Set(targetStaffIds);
+            db_js_1.fallbackStore.attendance = db_js_1.fallbackStore.attendance.filter((a) => !(a.date === date && (!restrictedBranchId || targetSet.has(a.staffId))));
             db_js_1.fallbackStore.attendance.push(...records);
             (0, db_js_1.saveFallbackToDisk)();
             return res.json({ success: true, count: records.length, data: records });
         }
-        await Attendance_js_1.AttendanceModel.deleteMany({ date });
-        const inserted = await Attendance_js_1.AttendanceModel.insertMany(records);
+        if (restrictedBranchId) {
+            await Attendance_js_1.AttendanceModel.deleteMany({ date, staffId: { $in: targetStaffIds } });
+        }
+        else {
+            await Attendance_js_1.AttendanceModel.deleteMany({ date });
+        }
+        const inserted = records.length > 0 ? await Attendance_js_1.AttendanceModel.insertMany(records) : [];
         res.json({ success: true, count: inserted.length, data: inserted });
     }
     catch (error) {
@@ -178,6 +259,10 @@ const deleteAttendance = async (req, res) => {
         const { staffId, date } = req.query;
         if (!staffId || !date) {
             return res.status(400).json({ success: false, message: 'staffId and date are required.' });
+        }
+        const access = await (0, branchAccess_js_1.verifyStaffBranchAccess)(staffId, req.user);
+        if (!access.allowed) {
+            return res.status(access.status || 403).json({ success: false, message: access.message });
         }
         if ((0, db_js_1.isUsingFallback)()) {
             db_js_1.fallbackStore.attendance = db_js_1.fallbackStore.attendance.filter((a) => !(a.staffId === staffId && a.date === date));

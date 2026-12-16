@@ -7,8 +7,18 @@ import { isUsingFallback, fallbackStore, saveFallbackToDisk } from '../config/db
 import { defaultSettings } from '../controllers/settingsController.js';
 
 export async function seedInitialData() {
+  if (process.env.NODE_ENV === 'production') {
+    console.log('[Seed] Automatic sample data seeding is disabled in production.');
+    return;
+  }
+
+  if (process.env.ENABLE_AUTO_SEED !== 'true') {
+    return;
+  }
+
   try {
-    const hashedSuperPassword = bcrypt.hashSync('admin123', 10);
+    const defaultPassword = (process.env.SEED_SUPERADMIN_PASSWORD || 'admin123').trim();
+    const hashedSuperPassword = bcrypt.hashSync(defaultPassword, 10);
 
     const defaultSuperAdmin = {
       id: 'usr-superadmin',
@@ -96,7 +106,7 @@ export async function seedInitialData() {
     const superAdminExists = await UserModel.findOne({ username: 'superadmin' });
     if (!superAdminExists) {
       await UserModel.create(defaultSuperAdmin);
-      console.log('[Seed] Seeded master Super Admin (username: superadmin, pass: admin123).');
+      console.log('[Seed] Seeded master Super Admin (username: superadmin).');
     }
 
     // Controlled biometric migration: prevent legacy 128-D face-api.js vectors from ever being used by InsightFace

@@ -4,6 +4,7 @@ import { AttendanceModel } from '../models/Attendance.js';
 import { PaymentModel } from '../models/Payment.js';
 import { LoanAdvanceModel } from '../models/LoanAdvance.js';
 import { isUsingFallback, fallbackStore, saveFallbackToDisk } from '../config/db.js';
+import { getRestrictedBranchId, isSuperAdmin, verifyStaffBranchAccess } from '../utils/branchAccess.js';
 
 function findFallbackStaffIndexById(id: string): number {
   const normalized = (id || '').trim().toLowerCase();
@@ -29,10 +30,15 @@ export const getStaff = async (req: Request, res: Response) => {
     const user = req.user;
     const requestedBranchId = (req.query.branchId as string) || '';
 
+    const restrictedBranchId = getRestrictedBranchId(user);
+    if (restrictedBranchId === '__NO_BRANCH__') {
+      return res.status(403).json({ success: false, message: 'Forbidden. No branch assigned to your account.' });
+    }
+
     // If branch admin, strictly filter to their branch
     let filterBranchId = '';
-    if (user && user.role !== 'superadmin' && user.branchId) {
-      filterBranchId = user.branchId;
+    if (restrictedBranchId) {
+      filterBranchId = restrictedBranchId;
     } else if (requestedBranchId && requestedBranchId !== 'all') {
       filterBranchId = requestedBranchId;
     }
@@ -65,12 +71,19 @@ export const getStaffById = async (req: Request, res: Response) => {
     if (isUsingFallback()) {
       const idx = findFallbackStaffIndexById(id);
       if (idx === -1) return res.status(404).json({ success: false, message: 'Staff member not found' });
-      return res.json({ success: true, data: stripBiometrics(fallbackStore.staff[idx]) });
+      const staff = fallbackStore.staff[idx];
+      if (!isSuperAdmin(req.user) && staff.branchId !== req.user?.branchId) {
+        return res.status(403).json({ success: false, message: 'Forbidden. You do not have access to staff from another branch.' });
+      }
+      return res.json({ success: true, data: stripBiometrics(staff) });
     }
     const staff = await StaffModel.findOne({ id: id.trim() })
       .select(BIOMETRIC_EXCLUSION_SELECT)
       .collation({ locale: 'en', strength: 2 });
     if (!staff) return res.status(404).json({ success: false, message: 'Staff member not found' });
+    if (!isSuperAdmin(req.user) && staff.branchId !== req.user?.branchId) {
+      return res.status(403).json({ success: false, message: 'Forbidden. You do not have access to staff from another branch.' });
+    }
     res.json({ success: true, data: staff });
   } catch (error: any) {
     res.status(500).json({ success: false, message: error.message });
@@ -89,7 +102,13 @@ export const createStaff = async (req: Request, res: Response) => {
 
     // Determine branchId
     let branchId = (body.branchId || '').trim();
-    if (req.user && req.user.role !== 'superadmin' && req.user.branchId) {
+    if (!isSuperAdmin(req.user)) {
+      if (!req.user?.branchId) {
+        return res.status(403).json({ success: false, message: 'Forbidden. No branch assigned to your account.' });
+      }
+      if (branchId && branchId !== req.user.branchId) {
+        return res.status(403).json({ success: false, message: 'Forbidden. Cannot create staff in another branch.' });
+      }
       branchId = req.user.branchId;
     }
 
@@ -129,6 +148,11 @@ export const createStaff = async (req: Request, res: Response) => {
 export const updateStaff = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const access = await verifyStaffBranchAccess(id, req.user);
+    if (!access.allowed) {
+      return res.status(access.status || 403).json({ success: false, message: access.message });
+    }
+
     const {
       faceDescriptor: _ignoredDesc,
       faceDescriptors: _ignoredDescs,
@@ -141,6 +165,11 @@ export const updateStaff = async (req: Request, res: Response) => {
       faceTemplateCount: _ignoredCount,
       ...updates
     } = req.body || {};
+
+    if (!isSuperAdmin(req.user) && updates.branchId && updates.branchId !== req.user?.branchId) {
+      return res.status(403).json({ success: false, message: 'Forbidden. Cannot move staff to another branch.' });
+    }
+
     const newId = updates.id ? updates.id.trim() : id;
 
     if (isUsingFallback()) {
@@ -197,6 +226,10 @@ export const updateStaff = async (req: Request, res: Response) => {
 export const deleteStaff = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const access = await verifyStaffBranchAccess(id, req.user);
+    if (!access.allowed) {
+      return res.status(access.status || 403).json({ success: false, message: access.message });
+    }
 
     if (isUsingFallback()) {
       fallbackStore.staff = fallbackStore.staff.filter((s) => s.id !== id);

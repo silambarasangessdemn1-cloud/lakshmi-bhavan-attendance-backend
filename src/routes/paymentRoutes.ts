@@ -4,11 +4,11 @@ import {
   recordPayment,
   deletePayment,
 } from '../controllers/paymentController.js';
-import { optionalAuth } from '../middleware/authMiddleware.js';
+import { authenticateToken } from '../middleware/authMiddleware.js';
 
 const router = Router();
 
-router.use(optionalAuth);
+router.use(authenticateToken);
 
 router.get('/', getPayments);
 router.post('/', recordPayment);

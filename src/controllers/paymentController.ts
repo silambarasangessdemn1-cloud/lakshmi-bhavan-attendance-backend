@@ -1,13 +1,38 @@
 import { Request, Response } from 'express';
 import { PaymentModel } from '../models/Payment.js';
 import { isUsingFallback, fallbackStore, saveFallbackToDisk } from '../config/db.js';
+import {
+  getRestrictedBranchId,
+  getStaffIdsForBranch,
+  isSuperAdmin,
+  verifyStaffBranchAccess,
+} from '../utils/branchAccess.js';
 
 export const getPayments = async (req: Request, res: Response) => {
   try {
     const { staffId, month } = req.query as { staffId?: string; month?: string };
+    const restrictedBranchId = getRestrictedBranchId(req.user);
+    if (restrictedBranchId === '__NO_BRANCH__') {
+      return res.status(403).json({ success: false, message: 'Forbidden. No branch assigned to your account.' });
+    }
+
+    let allowedStaffIds: string[] | null = null;
+    if (restrictedBranchId) {
+      allowedStaffIds = await getStaffIdsForBranch(restrictedBranchId);
+      if (staffId && !allowedStaffIds.includes(staffId)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden. You do not have access to payments from another branch.',
+        });
+      }
+    }
 
     if (isUsingFallback()) {
       let filtered = [...fallbackStore.payments];
+      if (allowedStaffIds) {
+        const allowedSet = new Set(allowedStaffIds);
+        filtered = filtered.filter((p) => allowedSet.has(p.staffId));
+      }
       if (staffId) filtered = filtered.filter((p) => p.staffId === staffId);
       if (month) filtered = filtered.filter((p) => p.month === month);
       filtered.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -15,7 +40,11 @@ export const getPayments = async (req: Request, res: Response) => {
     }
 
     const query: any = {};
-    if (staffId) query.staffId = staffId;
+    if (staffId) {
+      query.staffId = staffId;
+    } else if (allowedStaffIds) {
+      query.staffId = { $in: allowedStaffIds };
+    }
     if (month) query.month = month;
 
     const payments = await PaymentModel.find(query).sort({ timestamp: -1 });
@@ -32,6 +61,11 @@ export const recordPayment = async (req: Request, res: Response) => {
 
     if (!staffId || !month || !staffName) {
       return res.status(400).json({ success: false, message: 'staffId, month, and staffName are required.' });
+    }
+
+    const access = await verifyStaffBranchAccess(staffId, req.user);
+    if (!access.allowed) {
+      return res.status(access.status || 403).json({ success: false, message: access.message });
     }
 
     const id = body.id || `pay-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
@@ -88,9 +122,30 @@ export const deletePayment = async (req: Request, res: Response) => {
     const { id } = req.params;
 
     if (isUsingFallback()) {
+      const existing = fallbackStore.payments.find((p) => p.id === id);
+      if (!existing) {
+        return res.status(404).json({ success: false, message: 'Payment not found.' });
+      }
+      if (!isSuperAdmin(req.user)) {
+        const access = await verifyStaffBranchAccess(existing.staffId, req.user);
+        if (!access.allowed) {
+          return res.status(access.status || 403).json({ success: false, message: access.message });
+        }
+      }
       fallbackStore.payments = fallbackStore.payments.filter((p) => p.id !== id);
       saveFallbackToDisk();
       return res.json({ success: true, message: `Payment ${id} deleted.` });
+    }
+
+    const existing = await PaymentModel.findOne({ id }).lean();
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Payment not found.' });
+    }
+    if (!isSuperAdmin(req.user)) {
+      const access = await verifyStaffBranchAccess((existing as any).staffId, req.user);
+      if (!access.allowed) {
+        return res.status(access.status || 403).json({ success: false, message: access.message });
+      }
     }
 
     await PaymentModel.findOneAndDelete({ id });

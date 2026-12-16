@@ -2,8 +2,9 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = require("express");
 const settingsController_js_1 = require("../controllers/settingsController.js");
+const authMiddleware_js_1 = require("../middleware/authMiddleware.js");
 const router = (0, express_1.Router)();
-router.get('/', settingsController_js_1.getSettings);
-router.put('/', settingsController_js_1.updateSettings);
-router.post('/reset', settingsController_js_1.resetSettings);
+router.get('/', authMiddleware_js_1.authenticateToken, settingsController_js_1.getSettings);
+router.put('/', authMiddleware_js_1.authenticateToken, authMiddleware_js_1.requireSuperAdmin, settingsController_js_1.updateSettings);
+router.post('/reset', authMiddleware_js_1.authenticateToken, authMiddleware_js_1.requireSuperAdmin, settingsController_js_1.resetSettings);
 exports.default = router;

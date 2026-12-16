@@ -9,6 +9,7 @@ import jwt from 'jsonwebtoken';
 
 import { connectDB, fallbackStore } from '../dist/config/db.js';
 import masterRoutes from '../dist/routes/index.js';
+import admsRoutes from '../dist/routes/admsRoutes.js';
 import { JWT_SECRET } from '../dist/middleware/authMiddleware.js';
 import { parsePunchDate } from '../dist/controllers/biometricController.js';
 
@@ -18,15 +19,15 @@ let app;
 let adminToken;
 const SYNC_KEY = 'test-biometric-sync-secret-2026';
 
-async function invokeApp(method, pathUrl, { headers = {}, body = undefined } = {}) {
-  const rawBody = body !== undefined ? JSON.stringify(body) : '';
-  const stream = Readable.from(rawBody ? [Buffer.from(rawBody)] : []);
+async function invokeApp(method, pathUrl, { headers = {}, body = undefined, rawText = undefined } = {}) {
+  const payloadStr = rawText !== undefined ? rawText : body !== undefined ? JSON.stringify(body) : '';
+  const stream = Readable.from(payloadStr ? [Buffer.from(payloadStr)] : []);
   const req = Object.assign(stream, {
     method,
     url: pathUrl,
     headers: {
-      'content-type': 'application/json',
-      'content-length': String(Buffer.byteLength(rawBody)),
+      'content-type': rawText !== undefined ? 'text/plain' : 'application/json',
+      'content-length': String(Buffer.byteLength(payloadStr)),
       ...Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v])),
     },
     socket: { remoteAddress: '127.0.0.1' },
@@ -49,7 +50,7 @@ async function invokeApp(method, pathUrl, { headers = {}, body = undefined } = {
       } catch {
         json = text;
       }
-      resolve({ status: res.statusCode, json });
+      resolve({ status: res.statusCode, json, text });
       return res;
     };
     app.handle(req, res, (err) => {
@@ -143,11 +144,14 @@ before(async () => {
   if (fs.existsSync(DATA_FILE)) {
     originalDiskBackup = fs.readFileSync(DATA_FILE, 'utf8');
   }
+  process.env.NODE_ENV = 'test';
+  process.env.ENABLE_LOCAL_FALLBACK = 'true';
   process.env.BIOMETRIC_SYNC_KEY = SYNC_KEY;
   process.env.BIOMETRIC_MIN_OUT_GAP_MINUTES = '15';
   await connectDB('mongodb://127.0.0.1:1/test_unavailable');
 
   app = express();
+  app.use('/iclock', admsRoutes.default || admsRoutes);
   app.use(express.json({ limit: '10mb' }));
   app.use('/api', masterRoutes.default || masterRoutes);
 
@@ -405,4 +409,50 @@ test('USB Import: parses valid attlog.dat, rejects empty/invalid, and deduplicat
   assert.equal(repeatImport.status, 200);
   assert.equal(repeatImport.json.data.inserted, 0);
   assert.equal(repeatImport.json.data.duplicates, 4);
+});
+
+test('ADMS /iclock: handles handshake, real-time ATTLOG push, heartbeat, and SN allowlist', async () => {
+  // 1. Handshake GET /iclock/cdata
+  const handshake = await invokeApp('GET', '/iclock/cdata?SN=EUF7250100904&options=all');
+  assert.equal(handshake.status, 200);
+  assert.match(handshake.text, /GET OPTION FROM: EUF7250100904/);
+  assert.match(handshake.text, /TimeZone=330/);
+  assert.match(handshake.text, /Realtime=1/);
+
+  // 2. Push ATTLOG POST /iclock/cdata
+  const pushBody = [
+    '1\t2026-12-19 08:55:00\t0\t1\t0\t0',
+    '1\t2026-12-19 18:05:00\t1\t1\t0\t0',
+  ].join('\n');
+  const pushRes = await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=ATTLOG', {
+    rawText: pushBody,
+  });
+  assert.equal(pushRes.status, 200);
+  assert.equal(pushRes.text, 'OK: 2');
+
+  const att = fallbackStore.attendance.find((a) => a.staffId === 'EMP-001' && a.date === '2026-12-19');
+  assert.equal(att.inTime, '08:55');
+  assert.equal(att.outTime, '18:05');
+  assert.equal(att.verificationMode, 'biometric');
+
+  // 3. OPERLOG and getrequest heartbeat
+  const opRes = await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=OPERLOG', {
+    rawText: 'OPLOG 1\t2026-12-19 09:00:00',
+  });
+  assert.equal(opRes.status, 200);
+  assert.equal(opRes.text, 'OK');
+
+  const hbRes = await invokeApp('GET', '/iclock/getrequest?SN=EUF7250100904');
+  assert.equal(hbRes.status, 200);
+  assert.equal(hbRes.text, 'OK');
+
+  // 4. ADMS_ALLOWED_SNS enforcement
+  const prevAllowed = process.env.ADMS_ALLOWED_SNS;
+  try {
+    process.env.ADMS_ALLOWED_SNS = 'EUF7250100904';
+    const blocked = await invokeApp('GET', '/iclock/cdata?SN=UNKNOWN_SN_999&options=all');
+    assert.equal(blocked.status, 403);
+  } finally {
+    process.env.ADMS_ALLOWED_SNS = prevAllowed;
+  }
 });

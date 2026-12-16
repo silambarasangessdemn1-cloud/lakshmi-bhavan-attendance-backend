@@ -49,6 +49,12 @@ export const getBranches = async (req: Request, res: Response) => {
 export const getBranchById = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    if (req.user && req.user.role !== 'superadmin' && req.user.branchId !== id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden. You do not have access to another branch.',
+      });
+    }
     if (isUsingFallback()) {
       const branch = (fallbackStore.branches || []).find((b) => b.id === id);
       if (!branch) return res.status(404).json({ success: false, message: 'Branch not found' });

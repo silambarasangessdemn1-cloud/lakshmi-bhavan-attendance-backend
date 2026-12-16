@@ -12,8 +12,16 @@ const Staff_js_1 = require("../models/Staff.js");
 const db_js_1 = require("../config/db.js");
 const settingsController_js_1 = require("../controllers/settingsController.js");
 async function seedInitialData() {
+    if (process.env.NODE_ENV === 'production') {
+        console.log('[Seed] Automatic sample data seeding is disabled in production.');
+        return;
+    }
+    if (process.env.ENABLE_AUTO_SEED !== 'true') {
+        return;
+    }
     try {
-        const hashedSuperPassword = bcryptjs_1.default.hashSync('admin123', 10);
+        const defaultPassword = (process.env.SEED_SUPERADMIN_PASSWORD || 'admin123').trim();
+        const hashedSuperPassword = bcryptjs_1.default.hashSync(defaultPassword, 10);
         const defaultSuperAdmin = {
             id: 'usr-superadmin',
             username: 'superadmin',
@@ -89,7 +97,7 @@ async function seedInitialData() {
         const superAdminExists = await User_js_1.UserModel.findOne({ username: 'superadmin' });
         if (!superAdminExists) {
             await User_js_1.UserModel.create(defaultSuperAdmin);
-            console.log('[Seed] Seeded master Super Admin (username: superadmin, pass: admin123).');
+            console.log('[Seed] Seeded master Super Admin (username: superadmin).');
         }
         // Controlled biometric migration: prevent legacy 128-D face-api.js vectors from ever being used by InsightFace
         const legacyMig = await Staff_js_1.StaffModel.updateMany({

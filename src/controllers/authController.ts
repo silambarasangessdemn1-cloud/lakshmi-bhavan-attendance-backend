@@ -3,14 +3,14 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { UserModel, IUser } from '../models/User.js';
 import { BranchModel } from '../models/Branch.js';
-import { isUsingFallback, fallbackStore, saveFallbackToDisk } from '../config/db.js';
-import { JWT_SECRET } from '../middleware/authMiddleware.js';
+import { isUsingFallback, fallbackStore } from '../config/db.js';
+import { getJwtSecret } from '../middleware/authMiddleware.js';
 
 export const login = async (req: Request, res: Response) => {
   try {
-    const { username, password } = req.body;
+    const { username, password } = req.body || {};
 
-    if (!username || !password) {
+    if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
       return res.status(400).json({ success: false, message: 'Username and password are required.' });
     }
 
@@ -50,7 +50,7 @@ export const login = async (req: Request, res: Response) => {
       branchId: user.branchId || null,
     };
 
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+    const token = jwt.sign(payload, getJwtSecret(), { expiresIn: '7d' });
 
     res.json({
       success: true,

@@ -51,6 +51,12 @@ exports.getBranches = getBranches;
 const getBranchById = async (req, res) => {
     try {
         const { id } = req.params;
+        if (req.user && req.user.role !== 'superadmin' && req.user.branchId !== id) {
+            return res.status(403).json({
+                success: false,
+                message: 'Forbidden. You do not have access to another branch.',
+            });
+        }
         if ((0, db_js_1.isUsingFallback)()) {
             const branch = (db_js_1.fallbackStore.branches || []).find((b) => b.id === id);
             if (!branch)

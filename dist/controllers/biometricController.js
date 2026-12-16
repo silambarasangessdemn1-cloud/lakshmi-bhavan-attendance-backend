@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.getBiometricPunches = exports.upsertBiometricDevice = exports.getBiometricDevices = exports.importUsbAttlog = exports.syncBiometricPunches = void 0;
 exports.parsePunchDate = parsePunchDate;
+exports.touchBiometricDeviceHeartbeat = touchBiometricDeviceHeartbeat;
 exports.processBiometricBatch = processBiometricBatch;
 const BiometricDevice_js_1 = require("../models/BiometricDevice.js");
 const BiometricPunch_js_1 = require("../models/BiometricPunch.js");
@@ -227,6 +228,13 @@ async function upsertDeviceRecord(params) {
         $setOnInsert: { deviceSn: sn, ...(params.deviceName ? {} : { name: 'eSSL X2008' }) },
         $inc: { totalPunchesSynced: params.insertedCount },
     }, { upsert: true, new: true }).lean();
+}
+async function touchBiometricDeviceHeartbeat(deviceSn, ipAddress) {
+    return upsertDeviceRecord({
+        deviceSn,
+        ipAddress,
+        insertedCount: 0,
+    });
 }
 function computeInOutFromPunches(sortedPunches) {
     if (sortedPunches.length === 0)

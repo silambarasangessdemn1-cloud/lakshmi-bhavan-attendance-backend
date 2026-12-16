@@ -263,6 +263,14 @@ async function upsertDeviceRecord(params: {
   ).lean();
 }
 
+export async function touchBiometricDeviceHeartbeat(deviceSn: string, ipAddress?: string) {
+  return upsertDeviceRecord({
+    deviceSn,
+    ipAddress,
+    insertedCount: 0,
+  });
+}
+
 function computeInOutFromPunches(sortedPunches: Array<{ punchTime: string | Date; time: string }>) {
   if (sortedPunches.length === 0) return { inTime: '', outTime: '' };
   const first = sortedPunches[0];

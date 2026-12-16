@@ -8,20 +8,31 @@ import { isUsingFallback, isMongoDBConnected, fallbackStore, saveFallbackToDisk 
 import { defaultSettings } from './settingsController.js';
 
 export const getHealth = async (_req: Request, res: Response) => {
-  res.json({
-    status: 'ok',
+  const mongoConnected = isMongoDBConnected();
+  const fallbackActive = isUsingFallback();
+  const ready = mongoConnected || fallbackActive;
+
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ok' : 'degraded',
     timestamp: new Date().toISOString(),
     service: 'Shree Lakshmi Bhavan Attendance & Payroll API',
     database: {
-      type: isMongoDBConnected() ? 'MongoDB' : 'Local Fallback Storage',
-      connected: isMongoDBConnected(),
-      fallbackActive: isUsingFallback(),
+      connected: mongoConnected,
+      fallbackActive,
+      status: mongoConnected ? 'connected' : fallbackActive ? 'fallback' : 'disconnected',
     },
   });
 };
 
-export const resetAllData = async (_req: Request, res: Response) => {
+export const resetAllData = async (req: Request, res: Response) => {
   try {
+    if (req.body?.confirm !== 'RESET_ALL_DATA') {
+      return res.status(400).json({
+        success: false,
+        message: 'Explicit confirmation required. Send { "confirm": "RESET_ALL_DATA" } to reset data.',
+      });
+    }
+
     if (isUsingFallback()) {
       fallbackStore.staff = [];
       fallbackStore.attendance = [];
@@ -53,7 +64,13 @@ export const exportAllData = async (_req: Request, res: Response) => {
       return res.json({
         version: '1.0',
         exportedAt: new Date().toISOString(),
-        data: fallbackStore,
+        data: {
+          staff: fallbackStore.staff,
+          attendance: fallbackStore.attendance,
+          loanAdvances: fallbackStore.loanAdvances,
+          payments: fallbackStore.payments,
+          settings: fallbackStore.settings || defaultSettings,
+        },
       });
     }
 

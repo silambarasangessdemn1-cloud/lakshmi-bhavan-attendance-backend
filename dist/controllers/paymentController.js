@@ -3,11 +3,30 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.deletePayment = exports.recordPayment = exports.getPayments = void 0;
 const Payment_js_1 = require("../models/Payment.js");
 const db_js_1 = require("../config/db.js");
+const branchAccess_js_1 = require("../utils/branchAccess.js");
 const getPayments = async (req, res) => {
     try {
         const { staffId, month } = req.query;
+        const restrictedBranchId = (0, branchAccess_js_1.getRestrictedBranchId)(req.user);
+        if (restrictedBranchId === '__NO_BRANCH__') {
+            return res.status(403).json({ success: false, message: 'Forbidden. No branch assigned to your account.' });
+        }
+        let allowedStaffIds = null;
+        if (restrictedBranchId) {
+            allowedStaffIds = await (0, branchAccess_js_1.getStaffIdsForBranch)(restrictedBranchId);
+            if (staffId && !allowedStaffIds.includes(staffId)) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Forbidden. You do not have access to payments from another branch.',
+                });
+            }
+        }
         if ((0, db_js_1.isUsingFallback)()) {
             let filtered = [...db_js_1.fallbackStore.payments];
+            if (allowedStaffIds) {
+                const allowedSet = new Set(allowedStaffIds);
+                filtered = filtered.filter((p) => allowedSet.has(p.staffId));
+            }
             if (staffId)
                 filtered = filtered.filter((p) => p.staffId === staffId);
             if (month)
@@ -16,8 +35,12 @@ const getPayments = async (req, res) => {
             return res.json({ success: true, count: filtered.length, data: filtered });
         }
         const query = {};
-        if (staffId)
+        if (staffId) {
             query.staffId = staffId;
+        }
+        else if (allowedStaffIds) {
+            query.staffId = { $in: allowedStaffIds };
+        }
         if (month)
             query.month = month;
         const payments = await Payment_js_1.PaymentModel.find(query).sort({ timestamp: -1 });
@@ -34,6 +57,10 @@ const recordPayment = async (req, res) => {
         const { staffId, month, staffName, gross, net } = body;
         if (!staffId || !month || !staffName) {
             return res.status(400).json({ success: false, message: 'staffId, month, and staffName are required.' });
+        }
+        const access = await (0, branchAccess_js_1.verifyStaffBranchAccess)(staffId, req.user);
+        if (!access.allowed) {
+            return res.status(access.status || 403).json({ success: false, message: access.message });
         }
         const id = body.id || `pay-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
         const timestamp = body.timestamp || Date.now();
@@ -79,9 +106,29 @@ const deletePayment = async (req, res) => {
     try {
         const { id } = req.params;
         if ((0, db_js_1.isUsingFallback)()) {
+            const existing = db_js_1.fallbackStore.payments.find((p) => p.id === id);
+            if (!existing) {
+                return res.status(404).json({ success: false, message: 'Payment not found.' });
+            }
+            if (!(0, branchAccess_js_1.isSuperAdmin)(req.user)) {
+                const access = await (0, branchAccess_js_1.verifyStaffBranchAccess)(existing.staffId, req.user);
+                if (!access.allowed) {
+                    return res.status(access.status || 403).json({ success: false, message: access.message });
+                }
+            }
             db_js_1.fallbackStore.payments = db_js_1.fallbackStore.payments.filter((p) => p.id !== id);
             (0, db_js_1.saveFallbackToDisk)();
             return res.json({ success: true, message: `Payment ${id} deleted.` });
+        }
+        const existing = await Payment_js_1.PaymentModel.findOne({ id }).lean();
+        if (!existing) {
+            return res.status(404).json({ success: false, message: 'Payment not found.' });
+        }
+        if (!(0, branchAccess_js_1.isSuperAdmin)(req.user)) {
+            const access = await (0, branchAccess_js_1.verifyStaffBranchAccess)(existing.staffId, req.user);
+            if (!access.allowed) {
+                return res.status(access.status || 403).json({ success: false, message: access.message });
+            }
         }
         await Payment_js_1.PaymentModel.findOneAndDelete({ id });
         res.json({ success: true, message: `Payment ${id} deleted.` });

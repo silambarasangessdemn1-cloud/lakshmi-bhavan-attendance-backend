@@ -9,20 +9,29 @@ const Settings_js_1 = require("../models/Settings.js");
 const db_js_1 = require("../config/db.js");
 const settingsController_js_1 = require("./settingsController.js");
 const getHealth = async (_req, res) => {
-    res.json({
-        status: 'ok',
+    const mongoConnected = (0, db_js_1.isMongoDBConnected)();
+    const fallbackActive = (0, db_js_1.isUsingFallback)();
+    const ready = mongoConnected || fallbackActive;
+    res.status(ready ? 200 : 503).json({
+        status: ready ? 'ok' : 'degraded',
         timestamp: new Date().toISOString(),
         service: 'Shree Lakshmi Bhavan Attendance & Payroll API',
         database: {
-            type: (0, db_js_1.isMongoDBConnected)() ? 'MongoDB' : 'Local Fallback Storage',
-            connected: (0, db_js_1.isMongoDBConnected)(),
-            fallbackActive: (0, db_js_1.isUsingFallback)(),
+            connected: mongoConnected,
+            fallbackActive,
+            status: mongoConnected ? 'connected' : fallbackActive ? 'fallback' : 'disconnected',
         },
     });
 };
 exports.getHealth = getHealth;
-const resetAllData = async (_req, res) => {
+const resetAllData = async (req, res) => {
     try {
+        if (req.body?.confirm !== 'RESET_ALL_DATA') {
+            return res.status(400).json({
+                success: false,
+                message: 'Explicit confirmation required. Send { "confirm": "RESET_ALL_DATA" } to reset data.',
+            });
+        }
         if ((0, db_js_1.isUsingFallback)()) {
             db_js_1.fallbackStore.staff = [];
             db_js_1.fallbackStore.attendance = [];
@@ -53,7 +62,13 @@ const exportAllData = async (_req, res) => {
             return res.json({
                 version: '1.0',
                 exportedAt: new Date().toISOString(),
-                data: db_js_1.fallbackStore,
+                data: {
+                    staff: db_js_1.fallbackStore.staff,
+                    attendance: db_js_1.fallbackStore.attendance,
+                    loanAdvances: db_js_1.fallbackStore.loanAdvances,
+                    payments: db_js_1.fallbackStore.payments,
+                    settings: db_js_1.fallbackStore.settings || settingsController_js_1.defaultSettings,
+                },
             });
         }
         const [staff, attendance, loanAdvances, payments, settings] = await Promise.all([

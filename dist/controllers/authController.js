@@ -12,8 +12,8 @@ const db_js_1 = require("../config/db.js");
 const authMiddleware_js_1 = require("../middleware/authMiddleware.js");
 const login = async (req, res) => {
     try {
-        const { username, password } = req.body;
-        if (!username || !password) {
+        const { username, password } = req.body || {};
+        if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
             return res.status(400).json({ success: false, message: 'Username and password are required.' });
         }
         const cleanUsername = username.trim().toLowerCase();
@@ -45,7 +45,7 @@ const login = async (req, res) => {
             role: user.role,
             branchId: user.branchId || null,
         };
-        const token = jsonwebtoken_1.default.sign(payload, authMiddleware_js_1.JWT_SECRET, { expiresIn: '7d' });
+        const token = jsonwebtoken_1.default.sign(payload, (0, authMiddleware_js_1.getJwtSecret)(), { expiresIn: '7d' });
         res.json({
             success: true,
             message: 'Login successful.',
