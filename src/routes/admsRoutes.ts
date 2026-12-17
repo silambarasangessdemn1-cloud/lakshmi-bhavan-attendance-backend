@@ -15,9 +15,9 @@ router.use(
   })
 );
 
-router.get('/cdata', admsCdataGet);
-router.post('/cdata', admsCdataPost);
-router.get('/getrequest', admsGetRequest);
-router.post('/devicecmd', admsDeviceCmd);
+router.get(['/cdata', '/cdata.aspx'], admsCdataGet);
+router.post(['/cdata', '/cdata.aspx'], admsCdataPost);
+router.get(['/getrequest', '/getrequest.aspx'], admsGetRequest);
+router.post(['/devicecmd', '/devicecmd.aspx'], admsDeviceCmd);
 
 export default router;
