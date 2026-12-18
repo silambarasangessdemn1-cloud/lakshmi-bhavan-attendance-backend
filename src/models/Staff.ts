@@ -1,10 +1,17 @@
 import mongoose, { Schema, Document } from 'mongoose';
 
 export type FaceEnrollmentStatus = 'not_enrolled' | 'pending_reenrollment' | 'enrolled';
+export type StaffCategory = 'Hotel' | 'Bakery' | 'Parking';
+
+export interface IStaffShiftTiming {
+  inTime: string;
+  outTime: string;
+}
 
 export interface IStaff extends Document {
   id: string;
   name: string;
+  category?: StaffCategory | '';
   designation: string;
   phone: string;
   wage: number;
@@ -35,7 +42,12 @@ export interface IStaff extends Document {
   branchId?: string;
   notes?: string;
   joiningDate?: string;
+  shiftInTime?: string;
+  shiftOutTime?: string;
+  customTimings?: IStaffShiftTiming[];
   biometricUserId?: string;
+  machineFaceEnrolled?: boolean;
+  machineFpEnrolled?: boolean;
   status: 'active' | 'inactive';
   createdAt: Date;
   updatedAt: Date;
@@ -46,6 +58,12 @@ const StaffSchema = new Schema<IStaff>(
     id: { type: String, required: true, trim: true },
     name: { type: String, required: true, trim: true },
     branchId: { type: String, default: '', index: true, trim: true },
+    category: {
+      type: String,
+      enum: ['Hotel', 'Bakery', 'Parking', ''],
+      default: '',
+      trim: true,
+    },
     designation: { type: String, required: true, default: 'Staff', trim: true },
     phone: { type: String, default: '', trim: true },
     wage: { type: Number, required: true, default: 0, min: 0 },
@@ -77,7 +95,21 @@ const StaffSchema = new Schema<IStaff>(
     aadhaarCard: { type: String, default: '' },
     notes: { type: String, default: '', trim: true },
     joiningDate: { type: String, default: '' },
+    shiftInTime: { type: String, default: '', trim: true },
+    shiftOutTime: { type: String, default: '', trim: true },
+    customTimings: {
+      type: [
+        {
+          inTime: { type: String, default: '', trim: true },
+          outTime: { type: String, default: '', trim: true },
+          _id: false,
+        },
+      ],
+      default: [],
+    },
     biometricUserId: { type: String, default: '', trim: true, index: true },
+    machineFaceEnrolled: { type: Boolean, default: false },
+    machineFpEnrolled: { type: Boolean, default: false },
     status: { type: String, enum: ['active', 'inactive'], default: 'active' },
   },
   { timestamps: true }

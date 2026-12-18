@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
 import {
   processBiometricBatch,
+  processMachineRegistrations,
+  MachineRegistrationInput,
   IncomingPunchInput,
   touchBiometricDeviceHeartbeat,
 } from './biometricController.js';
@@ -67,17 +69,41 @@ export const admsCdataPost = async (req: Request, res: Response) => {
     return res.status(403).type('text/plain').send('ERROR: Device SN not allowed');
   }
 
-  if (table !== 'ATTLOG') {
-    await touchBiometricDeviceHeartbeat(sn, getClientIp(req)).catch(() => {});
-    return res.status(200).type('text/plain').send('OK');
-  }
-
   const rawBody =
     typeof req.body === 'string'
       ? req.body
       : Buffer.isBuffer(req.body)
       ? req.body.toString('utf8')
       : '';
+
+  if (table !== 'ATTLOG') {
+    if (table === 'OPERLOG' || table === 'BIODATA' || table === 'USERINFO') {
+      const registrations: MachineRegistrationInput[] = [];
+      const opLines = rawBody
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      for (const line of opLines) {
+        const pinMatch = line.match(/\bPIN=([^\t\s]+)/i);
+        if (!pinMatch) continue;
+        const biometricUserId = pinMatch[1].trim();
+        const upper = line.toUpperCase();
+        if (upper.startsWith('FACE ') || (upper.startsWith('BIODATA ') && /\bTYPE=9\b/i.test(line))) {
+          registrations.push({ biometricUserId, faceEnrolled: true });
+        } else if (upper.startsWith('FP ') || (upper.startsWith('BIODATA ') && /\bTYPE=1\b/i.test(line))) {
+          registrations.push({ biometricUserId, fpEnrolled: true });
+        }
+      }
+      await processMachineRegistrations({
+        deviceSn: sn,
+        ipAddress: getClientIp(req),
+        registrations,
+      }).catch(() => {});
+    } else {
+      await touchBiometricDeviceHeartbeat(sn, getClientIp(req)).catch(() => {});
+    }
+    return res.status(200).type('text/plain').send('OK');
+  }
 
   const lines = rawBody
     .split(/\r?\n/)

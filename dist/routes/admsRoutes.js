@@ -40,8 +40,8 @@ router.use(express_1.default.text({
     type: ['text/plain', 'application/octet-stream', 'application/x-www-form-urlencoded', '*/*'],
     limit: '2mb',
 }));
-router.get('/cdata', admsController_js_1.admsCdataGet);
-router.post('/cdata', admsController_js_1.admsCdataPost);
-router.get('/getrequest', admsController_js_1.admsGetRequest);
-router.post('/devicecmd', admsController_js_1.admsDeviceCmd);
+router.get(['/cdata', '/cdata.aspx'], admsController_js_1.admsCdataGet);
+router.post(['/cdata', '/cdata.aspx'], admsController_js_1.admsCdataPost);
+router.get(['/getrequest', '/getrequest.aspx'], admsController_js_1.admsGetRequest);
+router.post(['/devicecmd', '/devicecmd.aspx'], admsController_js_1.admsDeviceCmd);
 exports.default = router;

@@ -68,14 +68,31 @@ function formatISTDateAndTime(dateObj: Date): { date: string; time: string } {
 
 function normalizeVerifyMode(mode?: string | number): BiometricVerifyMode {
   if (mode === 1 || mode === '1' || mode === 'fingerprint' || mode === 'fp') return 'fingerprint';
-  if (mode === 15 || mode === '15' || mode === 'face') return 'face';
+  if (
+    mode === 15 ||
+    mode === '15' ||
+    mode === 20 ||
+    mode === '20' ||
+    mode === 21 ||
+    mode === '21' ||
+    mode === 25 ||
+    mode === '25' ||
+    mode === 'face' ||
+    mode === 'faceid' ||
+    mode === 'face_id'
+  ) {
+    return 'face';
+  }
   if (mode === 4 || mode === '4' || mode === 'card' || mode === 'rfid') return 'card';
-  if (mode === 3 || mode === '3' || mode === 'password' || mode === 'pin') return 'password';
+  if (mode === 2 || mode === '2' || mode === 3 || mode === '3' || mode === 'password' || mode === 'pin') {
+    return 'password';
+  }
   if (typeof mode === 'string') {
     const lower = mode.toLowerCase().trim();
     if (lower === 'fingerprint' || lower === 'face' || lower === 'card' || lower === 'password') {
       return lower;
     }
+    if (lower.includes('face')) return 'face';
   }
   return 'fingerprint';
 }
@@ -271,6 +288,60 @@ export async function touchBiometricDeviceHeartbeat(deviceSn: string, ipAddress?
   });
 }
 
+export interface MachineRegistrationInput {
+  biometricUserId: string;
+  faceEnrolled?: boolean;
+  fpEnrolled?: boolean;
+}
+
+export async function processMachineRegistrations(params: {
+  deviceSn: string;
+  ipAddress?: string;
+  registrations: MachineRegistrationInput[];
+}) {
+  const sn = (params.deviceSn || DEFAULT_DEVICE_SN).trim().toUpperCase();
+  await touchBiometricDeviceHeartbeat(sn, params.ipAddress).catch(() => {});
+  if (!params.registrations || params.registrations.length === 0) {
+    return { updated: 0 };
+  }
+
+  const device = await getDeviceRecord(sn);
+  const deviceBranchId = (device?.branchId || '').trim();
+  const staffList = await loadAllStaffForMapping();
+  const findStaff = buildBranchAwareLookup(staffList);
+
+  let updated = 0;
+  for (const reg of params.registrations) {
+    const bioId = String(reg.biometricUserId || '').trim();
+    if (!bioId) continue;
+    const staff = findStaff(bioId, deviceBranchId);
+    if (!staff) continue;
+
+    if (isUsingFallback()) {
+      const target = fallbackStore.staff.find((s) => s.id === staff.id);
+      if (target) {
+        if (reg.faceEnrolled) target.machineFaceEnrolled = true;
+        if (reg.fpEnrolled) target.machineFpEnrolled = true;
+        updated++;
+      }
+      continue;
+    }
+
+    const $set: Record<string, boolean> = {};
+    if (reg.faceEnrolled) $set.machineFaceEnrolled = true;
+    if (reg.fpEnrolled) $set.machineFpEnrolled = true;
+    if (Object.keys($set).length > 0) {
+      await StaffModel.updateOne({ id: staff.id }, { $set });
+      updated++;
+    }
+  }
+
+  if (isUsingFallback() && updated > 0) {
+    saveFallbackToDisk();
+  }
+  return { updated };
+}
+
 function computeInOutFromPunches(sortedPunches: Array<{ punchTime: string | Date; time: string }>) {
   if (sortedPunches.length === 0) return { inTime: '', outTime: '' };
   const first = sortedPunches[0];
@@ -303,6 +374,13 @@ async function recomputeAttendanceForStaffDate(
 
       if (punches.length === 0) return false;
       const { inTime, outTime } = computeInOutFromPunches(punches);
+      const hasFacePunch = punches.some((p) => p.verifyMode === 'face');
+      const biometricVerifyMode: BiometricVerifyMode = hasFacePunch
+        ? 'face'
+        : (punches[punches.length - 1]?.verifyMode as BiometricVerifyMode) || 'fingerprint';
+      const defaultNote = hasFacePunch
+        ? 'Synced from biometric face machine'
+        : 'Synced from biometric fingerprint machine';
 
       const idx = fallbackStore.attendance.findIndex(
         (a) => a.staffId === staffId && a.date === date
@@ -316,9 +394,16 @@ async function recomputeAttendanceForStaffDate(
           ...existing,
           status: 'present',
           inTime,
-          outTime: outTime || existing.outTime || '',
+          outTime,
           branchId: existing.branchId || branchId,
           verificationMode: 'biometric',
+          biometricVerifyMode,
+          notes:
+            !existing.notes ||
+            existing.notes === 'Synced from biometric fingerprint machine' ||
+            existing.notes === 'Synced from biometric face machine'
+              ? defaultNote
+              : existing.notes,
           updatedAt: new Date().toISOString(),
         };
       } else {
@@ -332,7 +417,8 @@ async function recomputeAttendanceForStaffDate(
           outTime,
           ot: 0,
           verificationMode: 'biometric',
-          notes: 'Synced from biometric fingerprint machine',
+          biometricVerifyMode,
+          notes: defaultNote,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         });
@@ -346,11 +432,25 @@ async function recomputeAttendanceForStaffDate(
     if (punches.length === 0) return false;
 
     const { inTime, outTime } = computeInOutFromPunches(punches);
+    const hasFacePunch = punches.some((p) => p.verifyMode === 'face');
+    const biometricVerifyMode: BiometricVerifyMode = hasFacePunch
+      ? 'face'
+      : (punches[punches.length - 1]?.verifyMode as BiometricVerifyMode) || 'fingerprint';
+    const defaultNote = hasFacePunch
+      ? 'Synced from biometric face machine'
+      : 'Synced from biometric fingerprint machine';
 
     const existing = await AttendanceModel.findOne({ staffId, date });
     if (existing && existing.verificationMode === 'manual' && existing.inTime) {
       return false;
     }
+
+    const nextNotes =
+      !existing?.notes ||
+      existing.notes === 'Synced from biometric fingerprint machine' ||
+      existing.notes === 'Synced from biometric face machine'
+        ? defaultNote
+        : existing.notes;
 
     await AttendanceModel.findOneAndUpdate(
       { staffId, date },
@@ -358,10 +458,11 @@ async function recomputeAttendanceForStaffDate(
         $set: {
           status: 'present',
           inTime,
-          ...(outTime ? { outTime } : {}),
+          outTime,
           branchId: existing?.branchId || branchId,
           verificationMode: 'biometric',
-          notes: existing?.notes || 'Synced from biometric fingerprint machine',
+          biometricVerifyMode,
+          notes: nextNotes,
         },
         $setOnInsert: {
           id: `${staffId}-${date}`,

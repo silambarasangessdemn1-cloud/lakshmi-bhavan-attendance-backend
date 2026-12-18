@@ -70,6 +70,7 @@ export const saveAttendanceRecord = async (req: Request, res: Response) => {
       return res.status(access.status || 403).json({ success: false, message: access.message });
     }
 
+    const verificationMode = body.verificationMode || 'manual';
     const id = body.id || `att-${staffId}-${date}`;
     const payload = {
       id,
@@ -77,9 +78,19 @@ export const saveAttendanceRecord = async (req: Request, res: Response) => {
       date,
       status,
       inTime: inTime || (status === 'present' || status === 'half' ? '09:00' : undefined),
-      outTime: outTime || (status === 'present' ? '18:00' : status === 'half' ? '13:30' : undefined),
+      outTime:
+        outTime !== undefined
+          ? outTime
+          : verificationMode === 'biometric'
+          ? ''
+          : status === 'present'
+          ? '18:00'
+          : status === 'half'
+          ? '13:30'
+          : undefined,
       ot: Number(ot) || 0,
-      verificationMode: body.verificationMode || 'manual',
+      verificationMode,
+      ...(body.biometricVerifyMode !== undefined ? { biometricVerifyMode: body.biometricVerifyMode } : {}),
       notes: notes || '',
     };
 

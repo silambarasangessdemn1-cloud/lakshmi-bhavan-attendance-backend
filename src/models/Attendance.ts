@@ -12,6 +12,7 @@ export interface IAttendance extends Document {
   outTime?: string;
   ot: number;
   verificationMode?: 'manual' | 'face' | 'biometric';
+  biometricVerifyMode?: 'fingerprint' | 'face' | 'card' | 'password';
   notes?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -33,6 +34,11 @@ const AttendanceSchema = new Schema<IAttendance>(
     outTime: { type: String, default: '' },
     ot: { type: Number, default: 0, min: 0 },
     verificationMode: { type: String, enum: ['manual', 'face', 'biometric'], default: 'manual' },
+    biometricVerifyMode: {
+      type: String,
+      enum: ['fingerprint', 'face', 'card', 'password', ''],
+      default: '',
+    },
     notes: { type: String, default: '' },
   },
   { timestamps: true }

@@ -437,10 +437,25 @@ test('ADMS /iclock: handles handshake, real-time ATTLOG push, heartbeat, and SN 
 
   // 3. OPERLOG and getrequest heartbeat
   const opRes = await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=OPERLOG', {
-    rawText: 'OPLOG 1\t2026-12-19 09:00:00',
+    rawText: 'OPLOG 1\t2026-12-19 09:00:00\nFACE PIN=1\tFID=0\nBIODATA Pin=2\tNo=0\tIndex=0\tValid=1\tDuress=0\tType=9',
   });
   assert.equal(opRes.status, 200);
   assert.equal(opRes.text, 'OK');
+
+  const emp1AfterOp = fallbackStore.staff.find((s) => s.id === 'EMP-001');
+  const emp2AfterOp = fallbackStore.staff.find((s) => s.id === 'EMP-002');
+  assert.equal(emp1AfterOp.machineFaceEnrolled, true);
+  assert.equal(emp2AfterOp.machineFaceEnrolled, true);
+
+  // 3b. Face ID ATTLOG punch (Verify=15) sets biometricVerifyMode='face'
+  const facePush = await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=ATTLOG', {
+    rawText: '2\t2026-12-20 09:02:00\t0\t15\t0\t0',
+  });
+  assert.equal(facePush.status, 200);
+  assert.equal(facePush.text, 'OK: 1');
+  const faceAtt = fallbackStore.attendance.find((a) => a.staffId === 'EMP-002' && a.date === '2026-12-20');
+  assert.equal(faceAtt.verificationMode, 'biometric');
+  assert.equal(faceAtt.biometricVerifyMode, 'face');
 
   const hbRes = await invokeApp('GET', '/iclock/getrequest?SN=EUF7250100904');
   assert.equal(hbRes.status, 200);
