@@ -158,7 +158,7 @@ async function loadAllStaffForMapping(): Promise<any[]> {
     return (fallbackStore.staff || []).filter((s) => s.status !== 'inactive');
   }
   return StaffModel.find({ status: { $ne: 'inactive' } })
-    .select('id name branchId biometricUserId status')
+    .select('id name branchId biometricUserId status customTimings shiftInTime shiftOutTime')
     .lean();
 }
 
@@ -342,6 +342,89 @@ export async function processMachineRegistrations(params: {
   return { updated };
 }
 
+const OT_GRACE_MINUTES = 30;
+
+function parseHHmmToMinutes(time?: string): number | null {
+  if (!time) return null;
+  const match = String(time).trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+
+function getStaffShiftPairs(staff: any): Array<{ inMin: number; outMin: number }> {
+  const rawShifts: Array<{ inTime?: string; outTime?: string }> =
+    Array.isArray(staff?.customTimings) && staff.customTimings.length > 0
+      ? staff.customTimings
+      : staff?.shiftInTime || staff?.shiftOutTime
+      ? [{ inTime: staff.shiftInTime, outTime: staff.shiftOutTime }]
+      : [];
+
+  return rawShifts
+    .map((s) => ({
+      inMin: parseHHmmToMinutes(s?.inTime),
+      outMin: parseHHmmToMinutes(s?.outTime),
+    }))
+    .filter((s): s is { inMin: number; outMin: number } => s.inMin !== null && s.outMin !== null);
+}
+
+function hasCrossDayShift(staff: any): boolean {
+  return getStaffShiftPairs(staff).some((s) => s.outMin <= s.inMin);
+}
+
+function shiftCalendarDate(dateStr: string, deltaDays: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
+function computeAutoOtHours(
+  staff: any,
+  inTime: string,
+  outTime: string,
+  isCrossDay = false
+): number {
+  if (!outTime) return 0;
+  const actualOut = parseHHmmToMinutes(outTime);
+  if (actualOut === null) return 0;
+
+  const validShifts = getStaffShiftPairs(staff);
+  if (validShifts.length === 0) return 0;
+
+  const actualIn = parseHHmmToMinutes(inTime);
+  let matched = validShifts[0];
+  if (actualIn !== null && validShifts.length > 1) {
+    let minDiff = Math.abs(actualIn - matched.inMin);
+    for (let i = 1; i < validShifts.length; i++) {
+      const diff = Math.abs(actualIn - validShifts[i].inMin);
+      if (diff < minDiff) {
+        minDiff = diff;
+        matched = validShifts[i];
+      }
+    }
+  }
+
+  let extraMinutes = 0;
+  if (matched.outMin === matched.inMin) {
+    // 24-hour continuous shift (e.g. 09:00 -> 09:00 next day)
+    extraMinutes = isCrossDay ? actualOut - matched.outMin : 0;
+  } else if (matched.outMin < matched.inMin) {
+    // Overnight shift (e.g., 22:00 - 06:00)
+    const shiftOutAdj = matched.outMin + 1440;
+    const actualOutAdj = isCrossDay || actualOut < matched.inMin ? actualOut + 1440 : actualOut;
+    extraMinutes = actualOutAdj - shiftOutAdj;
+  } else {
+    // Day shift; handle post-midnight checkout if actualOut is early morning
+    const actualOutAdj = actualOut < matched.inMin - 60 ? actualOut + 1440 : actualOut;
+    extraMinutes = actualOutAdj - matched.outMin;
+  }
+
+  if (extraMinutes <= OT_GRACE_MINUTES) return 0;
+  return Math.round((extraMinutes / 60) * 100) / 100;
+}
+
 function computeInOutFromPunches(sortedPunches: Array<{ punchTime: string | Date; time: string }>) {
   if (sortedPunches.length === 0) return { inTime: '', outTime: '' };
   const first = sortedPunches[0];
@@ -368,12 +451,58 @@ async function recomputeAttendanceForStaffDate(
     const branchId = String(staff.branchId || fallbackBranchId || '');
 
     if (isUsingFallback()) {
-      const punches = (fallbackStore.biometricPunches || [])
+      let punches = (fallbackStore.biometricPunches || [])
         .filter((p) => p.staffId === staffId && p.date === date)
         .sort((a, b) => new Date(a.punchTime).getTime() - new Date(b.punchTime).getTime());
 
       if (punches.length === 0) return false;
+
+      let updatedAny = false;
+      if (hasCrossDayShift(staff)) {
+        const prevDate = shiftCalendarDate(date, -1);
+        const prevIdx = fallbackStore.attendance.findIndex(
+          (a) => a.staffId === staffId && a.date === prevDate
+        );
+        const prevAtt = prevIdx !== -1 ? fallbackStore.attendance[prevIdx] : null;
+        if (prevAtt && prevAtt.verificationMode === 'biometric' && prevAtt.inTime) {
+          const prevPunches = (fallbackStore.biometricPunches || [])
+            .filter((p) => p.staffId === staffId && p.date === prevDate)
+            .sort((a, b) => new Date(a.punchTime).getTime() - new Date(b.punchTime).getTime());
+          if (prevPunches.length > 0) {
+            const prevFirstMs = new Date(prevPunches[0].punchTime).getTime();
+            const checkoutPunch = punches[0];
+            const checkoutMs = new Date(checkoutPunch.punchTime).getTime();
+            const elapsedHours = (checkoutMs - prevFirstMs) / 3600000;
+            if (
+              elapsedHours >= 4 &&
+              elapsedHours <= 36 &&
+              (!prevAtt.outTime || prevAtt.outTime === checkoutPunch.time)
+            ) {
+              if (!prevAtt.outTime) {
+                const prevOt = computeAutoOtHours(staff, prevAtt.inTime, checkoutPunch.time, true);
+                fallbackStore.attendance[prevIdx] = {
+                  ...prevAtt,
+                  outTime: checkoutPunch.time,
+                  ot: prevOt,
+                  biometricVerifyMode:
+                    checkoutPunch.verifyMode === 'face'
+                      ? 'face'
+                      : prevAtt.biometricVerifyMode || 'fingerprint',
+                  updatedAt: new Date().toISOString(),
+                };
+                updatedAny = true;
+              }
+              punches = punches.filter(
+                (p) => (new Date(p.punchTime).getTime() - checkoutMs) / 60000 >= MIN_OUT_PUNCH_GAP_MINUTES
+              );
+            }
+          }
+        }
+      }
+
+      if (punches.length === 0) return updatedAny;
       const { inTime, outTime } = computeInOutFromPunches(punches);
+      const autoOtHours = computeAutoOtHours(staff, inTime, outTime);
       const hasFacePunch = punches.some((p) => p.verifyMode === 'face');
       const biometricVerifyMode: BiometricVerifyMode = hasFacePunch
         ? 'face'
@@ -395,6 +524,7 @@ async function recomputeAttendanceForStaffDate(
           status: 'present',
           inTime,
           outTime,
+          ot: autoOtHours,
           branchId: existing.branchId || branchId,
           verificationMode: 'biometric',
           biometricVerifyMode,
@@ -415,7 +545,7 @@ async function recomputeAttendanceForStaffDate(
           status: 'present',
           inTime,
           outTime,
-          ot: 0,
+          ot: autoOtHours,
           verificationMode: 'biometric',
           biometricVerifyMode,
           notes: defaultNote,
@@ -426,12 +556,58 @@ async function recomputeAttendanceForStaffDate(
       return true;
     }
 
-    const punches = await BiometricPunchModel.find({ staffId, date })
+    let punches = await BiometricPunchModel.find({ staffId, date })
       .sort({ punchTime: 1 })
       .lean();
     if (punches.length === 0) return false;
 
+    let updatedAny = false;
+    if (hasCrossDayShift(staff)) {
+      const prevDate = shiftCalendarDate(date, -1);
+      const prevAtt = await AttendanceModel.findOne({ staffId, date: prevDate });
+      if (prevAtt && prevAtt.verificationMode === 'biometric' && prevAtt.inTime) {
+        const prevPunches = await BiometricPunchModel.find({ staffId, date: prevDate })
+          .sort({ punchTime: 1 })
+          .lean();
+        if (prevPunches.length > 0) {
+          const prevFirstMs = new Date(prevPunches[0].punchTime).getTime();
+          const checkoutPunch = punches[0];
+          const checkoutMs = new Date(checkoutPunch.punchTime).getTime();
+          const elapsedHours = (checkoutMs - prevFirstMs) / 3600000;
+          if (
+            elapsedHours >= 4 &&
+            elapsedHours <= 36 &&
+            (!prevAtt.outTime || prevAtt.outTime === checkoutPunch.time)
+          ) {
+            if (!prevAtt.outTime) {
+              const prevOt = computeAutoOtHours(staff, prevAtt.inTime, checkoutPunch.time, true);
+              await AttendanceModel.updateOne(
+                { staffId, date: prevDate },
+                {
+                  $set: {
+                    outTime: checkoutPunch.time,
+                    ot: prevOt,
+                    biometricVerifyMode:
+                      checkoutPunch.verifyMode === 'face'
+                        ? 'face'
+                        : prevAtt.biometricVerifyMode || 'fingerprint',
+                  },
+                }
+              );
+              updatedAny = true;
+            }
+            punches = punches.filter(
+              (p) => (new Date(p.punchTime).getTime() - checkoutMs) / 60000 >= MIN_OUT_PUNCH_GAP_MINUTES
+            );
+          }
+        }
+      }
+    }
+
+    if (punches.length === 0) return updatedAny;
+
     const { inTime, outTime } = computeInOutFromPunches(punches);
+    const autoOtHours = computeAutoOtHours(staff, inTime, outTime);
     const hasFacePunch = punches.some((p) => p.verifyMode === 'face');
     const biometricVerifyMode: BiometricVerifyMode = hasFacePunch
       ? 'face'
@@ -459,6 +635,7 @@ async function recomputeAttendanceForStaffDate(
           status: 'present',
           inTime,
           outTime,
+          ot: autoOtHours,
           branchId: existing?.branchId || branchId,
           verificationMode: 'biometric',
           biometricVerifyMode,
@@ -468,7 +645,6 @@ async function recomputeAttendanceForStaffDate(
           id: `${staffId}-${date}`,
           staffId,
           date,
-          ot: 0,
         },
       },
       { upsert: true, new: true }
@@ -595,7 +771,10 @@ export async function processBiometricBatch(params: {
   });
 
   let updatedAttendance = 0;
-  for (const { staff, date } of affectedPairs.values()) {
+  const sortedPairs = Array.from(affectedPairs.values()).sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+  for (const { staff, date } of sortedPairs) {
     const updated = await recomputeAttendanceForStaffDate(
       staff,
       date,

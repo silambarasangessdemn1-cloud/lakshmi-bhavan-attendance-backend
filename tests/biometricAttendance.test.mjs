@@ -457,6 +457,52 @@ test('ADMS /iclock: handles handshake, real-time ATTLOG push, heartbeat, and SN 
   assert.equal(faceAtt.verificationMode, 'biometric');
   assert.equal(faceAtt.biometricVerifyMode, 'face');
 
+  // 3c. Auto-OT after 30 minutes past shiftOutTime
+  const emp1 = fallbackStore.staff.find((s) => s.id === 'EMP-001');
+  emp1.shiftInTime = '09:00';
+  emp1.shiftOutTime = '18:00';
+  emp1.customTimings = [{ inTime: '09:00', outTime: '18:00' }];
+
+  // 25 mins extra (<= 30m grace) -> ot = 0
+  await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=ATTLOG', {
+    rawText: '1\t2026-12-21 09:00:00\t0\t15\n1\t2026-12-21 18:25:00\t1\t15',
+  });
+  const noOtAtt = fallbackStore.attendance.find((a) => a.staffId === 'EMP-001' && a.date === '2026-12-21');
+  assert.equal(noOtAtt.ot, 0);
+
+  // 90 mins extra (> 30m grace) -> ot = 1.5
+  await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=ATTLOG', {
+    rawText: '1\t2026-12-22 09:00:00\t0\t15\n1\t2026-12-22 19:30:00\t1\t15',
+  });
+  const autoOtAtt = fallbackStore.attendance.find((a) => a.staffId === 'EMP-001' && a.date === '2026-12-22');
+  assert.equal(autoOtAtt.ot, 1.5);
+
+  // 3d. 24-hour continuous shift (09:00 -> 09:00 next day): single scan at start + single scan at end
+  emp1.shiftInTime = '09:00';
+  emp1.shiftOutTime = '09:00';
+  emp1.customTimings = [{ inTime: '09:00', outTime: '09:00' }];
+
+  await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=ATTLOG', {
+    rawText: '1\t2026-12-24 09:00:00\t0\t15',
+  });
+  await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=ATTLOG', {
+    rawText: '1\t2026-12-25 10:30:00\t1\t15',
+  });
+  const shift24Att = fallbackStore.attendance.find((a) => a.staffId === 'EMP-001' && a.date === '2026-12-24');
+  const nextDayAtt = fallbackStore.attendance.find((a) => a.staffId === 'EMP-001' && a.date === '2026-12-25');
+  assert.equal(shift24Att.inTime, '09:00');
+  assert.equal(shift24Att.outTime, '10:30');
+  assert.equal(shift24Att.ot, 1.5);
+  assert.equal(nextDayAtt, undefined);
+
+  // Subsequent shift start on 2026-12-25 at 18:00 must NOT reuse 10:30 as Day 2 inTime
+  await invokeApp('POST', '/iclock/cdata?SN=EUF7250100904&table=ATTLOG', {
+    rawText: '1\t2026-12-25 18:00:00\t0\t15',
+  });
+  const day25NewShift = fallbackStore.attendance.find((a) => a.staffId === 'EMP-001' && a.date === '2026-12-25');
+  assert.equal(day25NewShift.inTime, '18:00');
+  assert.equal(day25NewShift.outTime, '');
+
   const hbRes = await invokeApp('GET', '/iclock/getrequest?SN=EUF7250100904');
   assert.equal(hbRes.status, 200);
   assert.equal(hbRes.text, 'OK');
