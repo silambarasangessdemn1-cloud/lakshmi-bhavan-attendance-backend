@@ -393,32 +393,24 @@ function computeAutoOtHours(
   const validShifts = getStaffShiftPairs(staff);
   if (validShifts.length === 0) return 0;
 
-  const actualIn = parseHHmmToMinutes(inTime);
-  let matched = validShifts[0];
-  if (actualIn !== null && validShifts.length > 1) {
-    let minDiff = Math.abs(actualIn - matched.inMin);
-    for (let i = 1; i < validShifts.length; i++) {
-      const diff = Math.abs(actualIn - validShifts[i].inMin);
-      if (diff < minDiff) {
-        minDiff = diff;
-        matched = validShifts[i];
-      }
-    }
-  }
+  // Multiple timings on a staff profile represent split working sessions in a single day (1 day total):
+  // the day starts at the first session's inTime and ends at the last session's outTime.
+  const dayInMin = validShifts[0].inMin;
+  const dayOutMin = validShifts[validShifts.length - 1].outMin;
 
   let extraMinutes = 0;
-  if (matched.outMin === matched.inMin) {
-    // 24-hour continuous shift (e.g. 09:00 -> 09:00 next day)
-    extraMinutes = isCrossDay ? actualOut - matched.outMin : 0;
-  } else if (matched.outMin < matched.inMin) {
-    // Overnight shift (e.g., 22:00 - 06:00)
-    const shiftOutAdj = matched.outMin + 1440;
-    const actualOutAdj = isCrossDay || actualOut < matched.inMin ? actualOut + 1440 : actualOut;
+  if (validShifts.length === 1 && dayOutMin === dayInMin) {
+    // 24-hour continuous duty (e.g. 09:00 -> 09:00 next day)
+    extraMinutes = isCrossDay ? actualOut - dayOutMin : 0;
+  } else if (dayOutMin < dayInMin) {
+    // Overnight duty (e.g., 22:00 - 06:00)
+    const shiftOutAdj = dayOutMin + 1440;
+    const actualOutAdj = isCrossDay || actualOut < dayInMin ? actualOut + 1440 : actualOut;
     extraMinutes = actualOutAdj - shiftOutAdj;
   } else {
-    // Day shift; handle post-midnight checkout if actualOut is early morning
-    const actualOutAdj = actualOut < matched.inMin - 60 ? actualOut + 1440 : actualOut;
-    extraMinutes = actualOutAdj - matched.outMin;
+    // Day duty; handle post-midnight checkout if actualOut is early morning
+    const actualOutAdj = actualOut < dayInMin - 60 ? actualOut + 1440 : actualOut;
+    extraMinutes = actualOutAdj - dayOutMin;
   }
 
   if (extraMinutes <= OT_GRACE_MINUTES) return 0;
